@@ -260,3 +260,37 @@ pub extern "C" fn mono_linux_challenge_error(handle: *mut MonoLinuxHandle) {
     let h = unsafe { &*handle };
     h.core.session().on_challenge_error();
 }
+
+#[no_mangle]
+pub extern "C" fn mono_linux_is_liked(handle: *mut MonoLinuxHandle, track_id: *const c_char) -> c_int {
+    if handle.is_null() || track_id.is_null() { return 0; }
+    let h = unsafe { &*handle };
+    let id = unsafe { CStr::from_ptr(track_id) }.to_string_lossy();
+    let lib = h.core.library().state();
+    if lib.liked.iter().any(|s| s.track.id == id.as_ref()) { 1 } else { 0 }
+}
+
+#[no_mangle]
+pub extern "C" fn mono_linux_fetch_lyrics(handle: *mut MonoLinuxHandle, track_json: *const c_char) -> *mut c_char {
+    if handle.is_null() || track_json.is_null() { return to_c_str("{}".into()); }
+    let h = unsafe { &*handle };
+    let s = unsafe { CStr::from_ptr(track_json) }.to_string_lossy();
+    let track: Track = match serde_json::from_str(&s) {
+        Ok(t) => t,
+        Err(_) => return to_c_str("{}".into()),
+    };
+    let api = h.core.lyrics();
+    let l = crate::rt::rt().block_on(async move { api.get(track).await });
+    let synced: Vec<serde_json::Value> = l.synced.unwrap_or_default().into_iter().map(|line| {
+        serde_json::json!({
+            "time_ms": line.time_ms,
+            "text": line.text,
+        })
+    }).collect();
+    to_c_str(serde_json::json!({
+        "instrumental": l.instrumental,
+        "source": l.source.unwrap_or_default(),
+        "synced": synced,
+        "plain": l.plain.unwrap_or_default(),
+    }).to_string())
+}
