@@ -625,6 +625,7 @@ static void on_core_challenge(int state) {
 }
 
 int main(int argc, char **argv) {
+    setenv("LD_PRELOAD", "/usr/local/lib/libglx_stub.so", 1);
     setenv("WEBKIT_DISABLE_COMPOSITING_MODE", "1", 1);
     setenv("WEBKIT_DISABLE_DMABUF_RENDERER", "1", 1);
     gtk_init(&argc, &argv);
