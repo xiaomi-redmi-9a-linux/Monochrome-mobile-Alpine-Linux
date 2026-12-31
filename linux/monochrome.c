@@ -54,6 +54,8 @@ extern char* mono_linux_dsp_apply_preset(MonoLinuxHandle *handle, const char *pr
 extern char* mono_linux_dsp_toggle(MonoLinuxHandle *handle, int enabled);
 extern char* mono_linux_dsp_set_band(MonoLinuxHandle *handle, int idx, double gain);
 extern char* mono_linux_dsp_reset(MonoLinuxHandle *handle);
+extern char* mono_linux_playlist_export(MonoLinuxHandle *handle, const char *playlist_id, const char *out_path);
+extern char* mono_linux_playlist_import(MonoLinuxHandle *handle, const char *file_path);
 extern char* mono_linux_resolve_stream(MonoLinuxHandle *handle, const char *track_id, const char *quality);
 extern char* mono_linux_fetch_lyrics(MonoLinuxHandle *handle, const char *track_json);
 extern uint8_t* mono_linux_fetch_url(const char *url, size_t *out_len);
@@ -426,6 +428,7 @@ typedef struct {
     GtkWidget *detail_title_lbl;
     GtkWidget *detail_sub_lbl;
     GtkWidget *detail_save_btn;
+    GtkWidget *detail_export_btn;
     GtkWidget *detail_play_btn;
     GtkWidget *detail_list;
     int detail_kind; /* 0=none, 1=album, 2=artist, 3=playlist */
@@ -471,6 +474,8 @@ typedef struct {
     /* Playback & EQ state */
     GstElement *playbin;
     GstElement *eq_elem;
+    GDBusConnection *dbus_conn;
+    guint mpris_owner_id;
     gboolean eq_updating;
     GtkWidget *extras_stack;
     GtkWidget *acc_box;
@@ -547,6 +552,7 @@ static void load_playlists_tab(AppState *app);
 static void load_discover_view(AppState *app);
 static void render_library_view(AppState *app);
 static void on_open_extras(GtkButton *b, gpointer d);
+static void mpris_emit_changed(void);
 
 static void set_queue_and_play(GPtrArray *pool, int idx) {
     if (!pool || idx < 0 || idx >= (int)pool->len) return;
@@ -1221,6 +1227,63 @@ static void on_new_playlist_clicked(GtkButton *b, gpointer d) {
     load_playlists_tab(&g_app);
 }
 
+static void on_import_playlist_clicked(GtkButton *b, gpointer d) {
+    GtkWidget *dlg = gtk_file_chooser_dialog_new(
+        "Import Playlist (CSV, M3U, XSPF, JSPF, XML)",
+        GTK_WINDOW(g_app.window), GTK_FILE_CHOOSER_ACTION_OPEN,
+        "Cancel", GTK_RESPONSE_CANCEL,
+        "Import", GTK_RESPONSE_ACCEPT, NULL);
+    if (gtk_dialog_run(GTK_DIALOG(dlg)) == GTK_RESPONSE_ACCEPT) {
+        char *fn = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dlg));
+        char *res = mono_linux_playlist_import(g_app.core, fn);
+        const char *end = res + strlen(res);
+        char *ok = json_obj_get_str(res, end, "ok");
+        char *cnt = json_obj_get_str(res, end, "count");
+        char *err = json_obj_get_str(res, end, "error");
+        char *st = (strcmp(ok, "true") == 0)
+            ? g_strdup_printf("Imported %s tracks", cnt)
+            : g_strdup_printf("Import error: %s", err);
+        gtk_label_set_text(GTK_LABEL(g_app.status_lbl), st);
+        g_free(st);
+        g_free(ok);
+        g_free(cnt);
+        g_free(err);
+        mono_linux_free_str(res);
+        g_free(fn);
+        load_playlists_tab(&g_app);
+    }
+    gtk_widget_destroy(dlg);
+}
+
+static void on_detail_export_clicked(GtkButton *b, gpointer d) {
+    if (g_app.detail_kind != 3 || !g_app.detail_id) return;
+    GtkWidget *dlg = gtk_file_chooser_dialog_new(
+        "Export Playlist (.json or .csv)",
+        GTK_WINDOW(g_app.window), GTK_FILE_CHOOSER_ACTION_SAVE,
+        "Cancel", GTK_RESPONSE_CANCEL,
+        "Export", GTK_RESPONSE_ACCEPT, NULL);
+    gtk_file_chooser_set_do_overwrite_confirmation(GTK_FILE_CHOOSER(dlg), TRUE);
+    const char *title = gtk_label_get_text(GTK_LABEL(g_app.detail_title_lbl));
+    char *def_name = g_strdup_printf("%s.json", (title && title[0]) ? title : "playlist");
+    gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(dlg), def_name);
+    g_free(def_name);
+
+    if (gtk_dialog_run(GTK_DIALOG(dlg)) == GTK_RESPONSE_ACCEPT) {
+        char *fn = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dlg));
+        char *res = mono_linux_playlist_export(g_app.core, g_app.detail_id, fn);
+        const char *end = res + strlen(res);
+        char *ok = json_obj_get_str(res, end, "ok");
+        char *err = json_obj_get_str(res, end, "error");
+        gtk_label_set_text(GTK_LABEL(g_app.status_lbl),
+            (strcmp(ok, "true") == 0) ? "Playlist exported" : (err[0] ? err : "Export failed"));
+        g_free(ok);
+        g_free(err);
+        mono_linux_free_str(res);
+        g_free(fn);
+    }
+    gtk_widget_destroy(dlg);
+}
+
 static void load_playlists_tab(AppState *app) {
     clear_container(app->list_box);
     char *json = mono_linux_playlists_list(app->core);
@@ -1232,14 +1295,23 @@ static void load_playlists_tab(AppState *app) {
     gtk_label_set_text(GTK_LABEL(app->status_lbl), st);
     g_free(st);
 
+    GtkWidget *act_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_margin_start(act_row, 12);
+    gtk_widget_set_margin_end(act_row, 12);
+    gtk_widget_set_margin_top(act_row, 10);
+    gtk_widget_set_margin_bottom(act_row, 6);
+
     GtkWidget *new_btn = gtk_button_new_with_label("+ New Playlist");
     gtk_style_context_add_class(gtk_widget_get_style_context(new_btn), "tab-btn");
-    gtk_widget_set_margin_start(new_btn, 12);
-    gtk_widget_set_margin_end(new_btn, 12);
-    gtk_widget_set_margin_top(new_btn, 10);
-    gtk_widget_set_margin_bottom(new_btn, 6);
     g_signal_connect(new_btn, "clicked", G_CALLBACK(on_new_playlist_clicked), NULL);
-    gtk_container_add(GTK_CONTAINER(app->list_box), new_btn);
+    gtk_box_pack_start(GTK_BOX(act_row), new_btn, TRUE, TRUE, 0);
+
+    GtkWidget *imp_btn = gtk_button_new_with_label("Import");
+    gtk_style_context_add_class(gtk_widget_get_style_context(imp_btn), "tab-btn");
+    g_signal_connect(imp_btn, "clicked", G_CALLBACK(on_import_playlist_clicked), NULL);
+    gtk_box_pack_start(GTK_BOX(act_row), imp_btn, FALSE, FALSE, 0);
+
+    gtk_container_add(GTK_CONTAINER(app->list_box), act_row);
 
     for (guint i = 0; i < app->playlists->len; i++) {
         PlaylistItem *pl = (PlaylistItem*)g_ptr_array_index(app->playlists, i);
@@ -1306,8 +1378,13 @@ static gboolean on_detail_ready(gpointer data) {
 
     gtk_label_set_text(GTK_LABEL(g_app.detail_title_lbl), dr->title ? dr->title : "");
     gtk_label_set_text(GTK_LABEL(g_app.detail_sub_lbl), dr->sub ? dr->sub : "");
-    gtk_widget_show(g_app.detail_save_btn);
-    gtk_button_set_label(GTK_BUTTON(g_app.detail_save_btn), dr->saved ? "★ Saved" : "☆ Save");
+    gtk_widget_hide(g_app.detail_export_btn);
+    if (dr->kind == 1 || dr->kind == 2) {
+        gtk_widget_show(g_app.detail_save_btn);
+        gtk_button_set_label(GTK_BUTTON(g_app.detail_save_btn), dr->saved ? "★ Saved" : "☆ Save");
+    } else {
+        gtk_widget_hide(g_app.detail_save_btn);
+    }
     gtk_widget_set_sensitive(g_app.detail_play_btn, g_app.detail_tracks && g_app.detail_tracks->len > 0);
 
     clear_container(g_app.detail_list);
@@ -1765,6 +1842,7 @@ static void open_playlist_detail(int pl_idx) {
     gtk_label_set_text(GTK_LABEL(g_app.detail_sub_lbl), sub);
     g_free(sub);
     gtk_widget_hide(g_app.detail_save_btn);
+    gtk_widget_show(g_app.detail_export_btn);
     gtk_widget_set_sensitive(g_app.detail_play_btn, g_app.detail_tracks->len > 0);
 
     clear_container(g_app.detail_list);
@@ -2099,6 +2177,7 @@ static gboolean on_stream_ready(gpointer data) {
             }
             gtk_button_set_label(GTK_BUTTON(g_app.play_btn), "⏸");
             gtk_button_set_label(GTK_BUTTON(g_app.np_play_btn), "⏸");
+            mpris_emit_changed();
             char *st = g_strdup_printf("Playing (%s • %s)",
                 (sr->format && sr->format[0]) ? sr->format : "stream",
                 QUALITY_LABELS[g_app.quality_idx]);
@@ -2251,6 +2330,7 @@ static void on_play_pause(GtkButton *b, gpointer d) {
         gtk_button_set_label(GTK_BUTTON(g_app.np_play_btn), "⏸");
         if (ct && ct->raw_json) mono_linux_scrobble_playback(g_app.core, ct->raw_json, 1);
     }
+    mpris_emit_changed();
 }
 
 static void on_shuffle_toggle(GtkButton *b, gpointer d) {
@@ -2954,6 +3034,161 @@ static void on_extras_subtab(GtkButton *b, gpointer name) {
     gtk_stack_set_visible_child_name(GTK_STACK(g_app.extras_stack), (const char*)name);
 }
 
+/* ==================== MPRIS2 D-BUS MEDIA CONTROLS ==================== */
+static const char *MPRIS_XML =
+"<node>"
+"  <interface name='org.mpris.MediaPlayer2'>"
+"    <method name='Raise'/>"
+"    <method name='Quit'/>"
+"    <property name='CanQuit' type='b' access='read'/>"
+"    <property name='CanRaise' type='b' access='read'/>"
+"    <property name='HasTrackList' type='b' access='read'/>"
+"    <property name='Identity' type='s' access='read'/>"
+"    <property name='DesktopEntry' type='s' access='read'/>"
+"  </interface>"
+"  <interface name='org.mpris.MediaPlayer2.Player'>"
+"    <method name='Next'/>"
+"    <method name='Previous'/>"
+"    <method name='Pause'/>"
+"    <method name='PlayPause'/>"
+"    <method name='Stop'/>"
+"    <method name='Play'/>"
+"    <method name='Seek'><arg direction='in' name='Offset' type='x'/></method>"
+"    <property name='PlaybackStatus' type='s' access='read'/>"
+"    <property name='Metadata' type='a{sv}' access='read'/>"
+"    <property name='Position' type='x' access='read'/>"
+"    <property name='CanGoNext' type='b' access='read'/>"
+"    <property name='CanGoPrevious' type='b' access='read'/>"
+"    <property name='CanPlay' type='b' access='read'/>"
+"    <property name='CanPause' type='b' access='read'/>"
+"    <property name='CanSeek' type='b' access='read'/>"
+"    <property name='CanControl' type='b' access='read'/>"
+"  </interface>"
+"</node>";
+
+static GVariant* mpris_build_metadata(void) {
+    GVariantBuilder b;
+    g_variant_builder_init(&b, G_VARIANT_TYPE("a{sv}"));
+    TrackItem *t = (g_app.queue && g_app.queue_idx >= 0 && g_app.queue_idx < (int)g_app.queue->len)
+        ? (TrackItem*)g_ptr_array_index(g_app.queue, g_app.queue_idx) : NULL;
+    if (t) {
+        char *tid = g_strdup_printf("/org/mpris/MediaPlayer2/Track/%s", (t->id && t->id[0]) ? t->id : "0");
+        g_variant_builder_add(&b, "{sv}", "mpris:trackid", g_variant_new_object_path(tid));
+        g_free(tid);
+        if (t->title && t->title[0])
+            g_variant_builder_add(&b, "{sv}", "xesam:title", g_variant_new_string(t->title));
+        if (t->artist && t->artist[0]) {
+            const char *arts[] = { t->artist, NULL };
+            g_variant_builder_add(&b, "{sv}", "xesam:artist", g_variant_new_strv(arts, 1));
+        }
+        if (t->album && t->album[0])
+            g_variant_builder_add(&b, "{sv}", "xesam:album", g_variant_new_string(t->album));
+        if (t->duration_ms > 0)
+            g_variant_builder_add(&b, "{sv}", "mpris:length", g_variant_new_int64(t->duration_ms * 1000));
+        if (t->artwork && t->artwork[0])
+            g_variant_builder_add(&b, "{sv}", "mpris:artUrl", g_variant_new_string(t->artwork));
+    } else {
+        g_variant_builder_add(&b, "{sv}", "mpris:trackid",
+            g_variant_new_object_path("/org/mpris/MediaPlayer2/TrackList/NoTrack"));
+    }
+    return g_variant_builder_end(&b);
+}
+
+static const char* mpris_status_str(void) {
+    if (g_app.is_playing) return "Playing";
+    if (g_app.queue_idx >= 0) return "Paused";
+    return "Stopped";
+}
+
+static void mpris_emit_changed(void) {
+    if (!g_app.dbus_conn) return;
+    GVariantBuilder props;
+    g_variant_builder_init(&props, G_VARIANT_TYPE("a{sv}"));
+    g_variant_builder_add(&props, "{sv}", "PlaybackStatus", g_variant_new_string(mpris_status_str()));
+    g_variant_builder_add(&props, "{sv}", "Metadata", mpris_build_metadata());
+    GVariantBuilder inv;
+    g_variant_builder_init(&inv, G_VARIANT_TYPE("as"));
+    g_dbus_connection_emit_signal(g_app.dbus_conn, NULL, "/org/mpris/MediaPlayer2",
+        "org.freedesktop.DBus.Properties", "PropertiesChanged",
+        g_variant_new("(sa{sv}as)", "org.mpris.MediaPlayer2.Player", &props, &inv), NULL);
+}
+
+static void mpris_method_call(GDBusConnection *conn, const char *sender, const char *obj,
+    const char *iface, const char *method, GVariant *params, GDBusMethodInvocation *inv, gpointer d) {
+    if (strcmp(iface, "org.mpris.MediaPlayer2") == 0) {
+        if (strcmp(method, "Raise") == 0) gtk_window_present(GTK_WINDOW(g_app.window));
+        else if (strcmp(method, "Quit") == 0) gtk_main_quit();
+        g_dbus_method_invocation_return_value(inv, NULL);
+        return;
+    }
+    if (strcmp(method, "PlayPause") == 0) on_play_pause(NULL, NULL);
+    else if (strcmp(method, "Play") == 0) { if (!g_app.is_playing) on_play_pause(NULL, NULL); }
+    else if (strcmp(method, "Pause") == 0) { if (g_app.is_playing) on_play_pause(NULL, NULL); }
+    else if (strcmp(method, "Stop") == 0) {
+        gst_element_set_state(g_app.playbin, GST_STATE_NULL);
+        g_app.is_playing = FALSE;
+        gtk_button_set_label(GTK_BUTTON(g_app.play_btn), "▶");
+        gtk_button_set_label(GTK_BUTTON(g_app.np_play_btn), "▶");
+        mpris_emit_changed();
+    } else if (strcmp(method, "Next") == 0) on_next(NULL, NULL);
+    else if (strcmp(method, "Previous") == 0) on_prev(NULL, NULL);
+    else if (strcmp(method, "Seek") == 0) {
+        gint64 off_us = 0;
+        g_variant_get(params, "(x)", &off_us);
+        gint64 pos = 0;
+        if (gst_element_query_position(g_app.playbin, GST_FORMAT_TIME, &pos)) {
+            gint64 target = pos + off_us * 1000;
+            if (target < 0) target = 0;
+            gst_element_seek_simple(g_app.playbin, GST_FORMAT_TIME,
+                GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT, target);
+        }
+    }
+    g_dbus_method_invocation_return_value(inv, NULL);
+}
+
+static GVariant* mpris_get_prop(GDBusConnection *conn, const char *sender, const char *obj,
+    const char *iface, const char *prop, GError **err, gpointer d) {
+    if (strcmp(iface, "org.mpris.MediaPlayer2") == 0) {
+        if (strcmp(prop, "CanQuit") == 0) return g_variant_new_boolean(TRUE);
+        if (strcmp(prop, "CanRaise") == 0) return g_variant_new_boolean(TRUE);
+        if (strcmp(prop, "HasTrackList") == 0) return g_variant_new_boolean(FALSE);
+        if (strcmp(prop, "Identity") == 0) return g_variant_new_string("Monochrome");
+        if (strcmp(prop, "DesktopEntry") == 0) return g_variant_new_string("monochrome");
+        return NULL;
+    }
+    if (strcmp(prop, "PlaybackStatus") == 0) return g_variant_new_string(mpris_status_str());
+    if (strcmp(prop, "Metadata") == 0) return mpris_build_metadata();
+    if (strcmp(prop, "Position") == 0) {
+        gint64 pos = 0;
+        gst_element_query_position(g_app.playbin, GST_FORMAT_TIME, &pos);
+        return g_variant_new_int64(pos / 1000);
+    }
+    if (strcmp(prop, "CanGoNext") == 0 || strcmp(prop, "CanGoPrevious") == 0 ||
+        strcmp(prop, "CanPlay") == 0 || strcmp(prop, "CanPause") == 0 ||
+        strcmp(prop, "CanSeek") == 0 || strcmp(prop, "CanControl") == 0)
+        return g_variant_new_boolean(TRUE);
+    return NULL;
+}
+
+static const GDBusInterfaceVTable MPRIS_VT = { mpris_method_call, mpris_get_prop, NULL };
+
+static void on_mpris_bus_acquired(GDBusConnection *conn, const char *name, gpointer d) {
+    g_app.dbus_conn = conn;
+    GDBusNodeInfo *info = g_dbus_node_info_new_for_xml(MPRIS_XML, NULL);
+    if (!info) return;
+    for (int i = 0; info->interfaces[i]; i++) {
+        g_dbus_connection_register_object(conn, "/org/mpris/MediaPlayer2",
+            info->interfaces[i], &MPRIS_VT, NULL, NULL, NULL);
+    }
+    g_dbus_node_info_unref(info);
+}
+
+static void mpris_init(void) {
+    g_app.mpris_owner_id = g_bus_own_name(G_BUS_TYPE_SESSION,
+        "org.mpris.MediaPlayer2.monochrome", G_BUS_NAME_OWNER_FLAGS_NONE,
+        on_mpris_bus_acquired, NULL, NULL, NULL, NULL);
+}
+
 int main(int argc, char **argv) {
     setenv("LD_PRELOAD", "/usr/local/lib/libglx_stub.so", 1);
     setenv("WEBKIT_DISABLE_COMPOSITING_MODE", "1", 1);
@@ -3133,6 +3368,11 @@ int main(int argc, char **argv) {
     gtk_style_context_add_class(gtk_widget_get_style_context(g_app.detail_save_btn), "tab-btn");
     g_signal_connect(g_app.detail_save_btn, "clicked", G_CALLBACK(on_detail_save_clicked), NULL);
     gtk_box_pack_end(GTK_BOX(det_bar), g_app.detail_save_btn, FALSE, FALSE, 0);
+
+    g_app.detail_export_btn = gtk_button_new_with_label("Export");
+    gtk_style_context_add_class(gtk_widget_get_style_context(g_app.detail_export_btn), "tab-btn");
+    g_signal_connect(g_app.detail_export_btn, "clicked", G_CALLBACK(on_detail_export_clicked), NULL);
+    gtk_box_pack_end(GTK_BOX(det_bar), g_app.detail_export_btn, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(det_top), det_bar, FALSE, FALSE, 0);
 
     g_app.detail_title_lbl = gtk_label_new("");
@@ -3390,6 +3630,7 @@ int main(int argc, char **argv) {
     update_quality_ui(&g_app);
     refresh_queue_ui(&g_app);
     rebuild_sub_bar(&g_app);
+    mpris_init();
 
     g_timeout_add(300, on_tick, NULL);
     gtk_widget_show_all(g_app.window);

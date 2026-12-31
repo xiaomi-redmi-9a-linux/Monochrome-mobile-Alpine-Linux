@@ -987,3 +987,93 @@ pub extern "C" fn mono_linux_dsp_reset(handle: *mut MonoLinuxHandle) -> *mut c_c
     h.dsp.reset();
     to_c_str(dsp_state_json(&h.dsp))
 }
+
+#[no_mangle]
+pub extern "C" fn mono_linux_playlist_export(
+    handle: *mut MonoLinuxHandle,
+    playlist_id: *const c_char,
+    out_path: *const c_char,
+) -> *mut c_char {
+    if handle.is_null() || playlist_id.is_null() || out_path.is_null() {
+        return to_c_str(r#"{"ok":false,"error":"Missing arguments"}"#.into());
+    }
+    let h = unsafe { &*handle };
+    let pid = unsafe { CStr::from_ptr(playlist_id) }.to_string_lossy().into_owned();
+    let path = unsafe { CStr::from_ptr(out_path) }.to_string_lossy().into_owned();
+    let Some(pl) = h.core.playlists().state().by_id(&pid).cloned() else {
+        return to_c_str(r#"{"ok":false,"error":"Playlist not found"}"#.into());
+    };
+    let core = h.core.clone();
+    let is_csv = path.to_ascii_lowercase().ends_with(".csv");
+    let res = crate::rt::rt().block_on(async move {
+        if is_csv {
+            core.export_playlist_csv(pl).await
+        } else {
+            core.export_playlist_json(pl).await
+        }
+    });
+    match res {
+        Ok(data) => match std::fs::write(&path, data) {
+            Ok(()) => to_c_str(serde_json::json!({ "ok": true, "path": path }).to_string()),
+            Err(e) => to_c_str(serde_json::json!({ "ok": false, "error": e.to_string() }).to_string()),
+        },
+        Err(e) => to_c_str(serde_json::json!({ "ok": false, "error": e.to_string() }).to_string()),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mono_linux_playlist_import(
+    handle: *mut MonoLinuxHandle,
+    file_path: *const c_char,
+) -> *mut c_char {
+    if handle.is_null() || file_path.is_null() {
+        return to_c_str(r#"{"ok":false,"error":"Missing file path"}"#.into());
+    }
+    let h = unsafe { &*handle };
+    let path = unsafe { CStr::from_ptr(file_path) }.to_string_lossy().into_owned();
+    let Some(fmt) = crate::playlist_io::detect_import_format(path.clone()) else {
+        return to_c_str(r#"{"ok":false,"error":"Unsupported playlist format"}"#.into());
+    };
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) => return to_c_str(serde_json::json!({ "ok": false, "error": e.to_string() }).to_string()),
+    };
+    let parsed = match crate::playlist_io::parse_playlist(fmt, text) {
+        Ok(p) => p,
+        Err(e) => return to_c_str(serde_json::json!({ "ok": false, "error": e.to_string() }).to_string()),
+    };
+    let fallback_name = if parsed.name.trim().is_empty() {
+        std::path::Path::new(&path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Imported Playlist")
+            .to_string()
+    } else {
+        parsed.name.clone()
+    };
+    let core = h.core.clone();
+    let res = crate::rt::rt().block_on(async move {
+        core.import_playlist(parsed, false, None).await
+    });
+    match res {
+        Ok(ir) => {
+            let mut total = 0usize;
+            if !ir.playlists.is_empty() {
+                for p in &ir.playlists {
+                    total += p.tracks.len();
+                    h.core.playlists().create(p.name.clone(), p.tracks.clone(), String::new(), None, false);
+                }
+            } else {
+                total = ir.tracks.len();
+                h.core.playlists().create(fallback_name.clone(), ir.tracks, String::new(), None, false);
+            }
+            to_c_str(serde_json::json!({
+                "ok": true,
+                "name": fallback_name,
+                "count": total,
+                "missing": ir.missing.len(),
+            }).to_string())
+        }
+        Err(e) => to_c_str(serde_json::json!({ "ok": false, "error": e.to_string() }).to_string()),
+    }
+}
