@@ -489,6 +489,9 @@ typedef struct {
     GtkWidget *eq_box;
     GtkWidget *eq_switch;
     GtkWidget *eq_sliders[10];
+    GtkWidget *eq_preset_btns[24];
+    char *eq_preset_ids[24];
+    int eq_preset_count;
     gboolean is_playing;
     int current_tab;     /* 0=Search, 1=Discover, 2=Library, 3=Playlists */
     int search_filter;   /* 0=Tracks, 1=Albums, 2=Artists */
@@ -2926,6 +2929,18 @@ static void apply_dsp_to_gst(const char *json) {
         gtk_switch_set_active(GTK_SWITCH(g_app.eq_switch), enabled);
         g_app.eq_updating = FALSE;
     }
+    char *active_preset = json_obj_get_str(json, end, "preset");
+    for (int i = 0; i < g_app.eq_preset_count; i++) {
+        if (!g_app.eq_preset_btns[i]) continue;
+        GtkStyleContext *ctx = gtk_widget_get_style_context(g_app.eq_preset_btns[i]);
+        if (active_preset && active_preset[0] && g_app.eq_preset_ids[i] &&
+            strcmp(g_app.eq_preset_ids[i], active_preset) == 0) {
+            gtk_style_context_add_class(ctx, "sub-active");
+        } else {
+            gtk_style_context_remove_class(ctx, "sub-active");
+        }
+    }
+    g_free(active_preset);
 }
 
 static void refresh_account_ui(void);
@@ -3239,6 +3254,12 @@ static void on_eq_slider_changed(GtkRange *range, gpointer idx_p) {
 
 static void build_eq_ui(void) {
     clear_container(g_app.eq_box);
+    for (int i = 0; i < g_app.eq_preset_count; i++) {
+        g_free(g_app.eq_preset_ids[i]);
+        g_app.eq_preset_ids[i] = NULL;
+        g_app.eq_preset_btns[i] = NULL;
+    }
+    g_app.eq_preset_count = 0;
     char *json = mono_linux_dsp_state(g_app.core);
     const char *end = json + strlen(json);
 
@@ -3274,6 +3295,11 @@ static void build_eq_ui(void) {
                 char *pname = json_obj_get_str(p, ve, "name");
                 GtkWidget *pb = gtk_button_new_with_label(pname);
                 gtk_style_context_add_class(gtk_widget_get_style_context(pb), "sub-btn");
+                if (g_app.eq_preset_count < 24) {
+                    g_app.eq_preset_btns[g_app.eq_preset_count] = pb;
+                    g_app.eq_preset_ids[g_app.eq_preset_count] = g_strdup(pid);
+                    g_app.eq_preset_count++;
+                }
                 g_signal_connect_data(pb, "clicked", G_CALLBACK(on_eq_preset_clicked), pid, (GClosureNotify)g_free, 0);
                 gtk_container_add(GTK_CONTAINER(pflow), pb);
                 g_free(pname);
