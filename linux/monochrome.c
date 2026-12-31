@@ -440,7 +440,9 @@ typedef struct {
     GPtrArray *detail_albums;
 
     /* Now Playing page */
+    GtkCssProvider *np_bg_css;
     GtkWidget *np_stack;
+    GtkWidget *np_dock_btns[3];
     GtkWidget *np_like_btn;
     GtkWidget *np_quality_lbl;
     GtkWidget *np_big_art;
@@ -449,6 +451,7 @@ typedef struct {
     GtkWidget *np_big_album;
     GtkWidget *np_progress_scale;
     GtkWidget *np_time_lbl;
+    GtkWidget *np_time_tot;
     GtkWidget *np_play_btn;
     GtkWidget *shuffle_btn;
     GtkWidget *repeat_btn;
@@ -2303,9 +2306,34 @@ static gboolean on_stream_ready(gpointer data) {
                     gtk_image_set_from_pixbuf(GTK_IMAGE(g_app.art_img), small);
                     g_object_unref(small);
 
-                    GdkPixbuf *big = gdk_pixbuf_scale_simple(pb, 340, 340, GDK_INTERP_BILINEAR);
+                    GdkPixbuf *big = gdk_pixbuf_scale_simple(pb, 520, 520, GDK_INTERP_BILINEAR);
                     gtk_image_set_from_pixbuf(GTK_IMAGE(g_app.np_big_art), big);
                     g_object_unref(big);
+
+                    if (g_app.np_bg_css) {
+                        GdkPixbuf *tiny = gdk_pixbuf_scale_simple(pb, 8, 8, GDK_INTERP_BILINEAR);
+                        if (tiny) {
+                            const guchar *px = gdk_pixbuf_get_pixels(tiny);
+                            int nc = gdk_pixbuf_get_n_channels(tiny);
+                            int rs = gdk_pixbuf_get_rowstride(tiny);
+                            long r = 0, g = 0, b = 0;
+                            for (int y = 0; y < 8; y++) {
+                                for (int x = 0; x < 8; x++) {
+                                    const guchar *p = px + y * rs + x * nc;
+                                    r += p[0]; g += p[1]; b += p[2];
+                                }
+                            }
+                            r = (r / 64) * 38 / 100;
+                            g = (g / 64) * 38 / 100;
+                            b = (b / 64) * 38 / 100;
+                            char *css = g_strdup_printf(
+                                ".np-page { background: linear-gradient(to bottom, rgb(%ld,%ld,%ld), #000000 68%%); }",
+                                r, g, b);
+                            gtk_css_provider_load_from_data(g_app.np_bg_css, css, -1, NULL);
+                            g_free(css);
+                            g_object_unref(tiny);
+                        }
+                    }
                 }
             }
             g_object_unref(loader);
@@ -2456,7 +2484,54 @@ static void on_close_np(GtkButton *b, gpointer d) {
     gtk_stack_set_visible_child_name(GTK_STACK(g_app.main_stack), "browse");
 }
 static void on_np_subtab(GtkButton *b, gpointer name) {
-    gtk_stack_set_visible_child_name(GTK_STACK(g_app.np_stack), (const char*)name);
+    const char *n = (const char*)name;
+    gtk_stack_set_visible_child_name(GTK_STACK(g_app.np_stack), n);
+    int idx = (strcmp(n, "player") == 0) ? 0 : (strcmp(n, "lyrics") == 0 ? 1 : 2);
+    for (int i = 0; i < 3; i++) {
+        if (!g_app.np_dock_btns[i]) continue;
+        GtkStyleContext *ctx = gtk_widget_get_style_context(g_app.np_dock_btns[i]);
+        if (i == idx) gtk_style_context_add_class(ctx, "sub-active");
+        else gtk_style_context_remove_class(ctx, "sub-active");
+    }
+}
+
+static void on_np_open_eq(GtkButton *b, gpointer d) {
+    on_open_extras(NULL, NULL);
+    gtk_stack_set_visible_child_name(GTK_STACK(g_app.extras_stack), "eq");
+}
+
+static void on_np_more_clicked(GtkButton *btn, gpointer d) {
+    GtkWidget *pop = gtk_popover_new(GTK_WIDGET(btn));
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+    gtk_widget_set_margin_start(box, 8);
+    gtk_widget_set_margin_end(box, 8);
+    gtk_widget_set_margin_top(box, 8);
+    gtk_widget_set_margin_bottom(box, 8);
+
+    GtkWidget *b_p = gtk_button_new_with_label("♫  Add to Playlist");
+    GtkWidget *b_d = gtk_button_new_with_label("⬇  Download Offline");
+    GtkWidget *b_r = gtk_button_new_with_label("◎  Start Radio");
+    GtkWidget *b_e = gtk_button_new_with_label("⚙  Equalizer");
+    gtk_style_context_add_class(gtk_widget_get_style_context(b_p), "pop-btn");
+    gtk_style_context_add_class(gtk_widget_get_style_context(b_d), "pop-btn");
+    gtk_style_context_add_class(gtk_widget_get_style_context(b_r), "pop-btn");
+    gtk_style_context_add_class(gtk_widget_get_style_context(b_e), "pop-btn");
+    g_signal_connect(b_p, "clicked", G_CALLBACK(on_np_add_pl_clicked), NULL);
+    g_signal_connect(b_p, "clicked", G_CALLBACK(on_pop_action), pop);
+    g_signal_connect(b_d, "clicked", G_CALLBACK(on_np_dl_clicked), NULL);
+    g_signal_connect(b_d, "clicked", G_CALLBACK(on_pop_action), pop);
+    g_signal_connect(b_r, "clicked", G_CALLBACK(on_np_radio_clicked), NULL);
+    g_signal_connect(b_r, "clicked", G_CALLBACK(on_pop_action), pop);
+    g_signal_connect(b_e, "clicked", G_CALLBACK(on_np_open_eq), NULL);
+    g_signal_connect(b_e, "clicked", G_CALLBACK(on_pop_action), pop);
+
+    gtk_box_pack_start(GTK_BOX(box), b_p, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), b_d, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), b_r, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), b_e, FALSE, FALSE, 0);
+    gtk_container_add(GTK_CONTAINER(pop), box);
+    gtk_widget_show_all(box);
+    gtk_popover_popup(GTK_POPOVER(pop));
 }
 
 static void on_play_pause(GtkButton *b, gpointer d) {
@@ -2489,13 +2564,13 @@ static void on_repeat_toggle(GtkButton *b, gpointer d) {
     g_app.repeat_mode = (g_app.repeat_mode + 1) % 3;
     GtkStyleContext *ctx = gtk_widget_get_style_context(GTK_WIDGET(b));
     if (g_app.repeat_mode == 0) {
-        gtk_button_set_label(b, "🔁");
+        gtk_button_set_label(b, "↻");
         gtk_style_context_remove_class(ctx, "ctrl-active");
     } else if (g_app.repeat_mode == 1) {
-        gtk_button_set_label(b, "🔁 All");
+        gtk_button_set_label(b, "↻ All");
         gtk_style_context_add_class(ctx, "ctrl-active");
     } else {
-        gtk_button_set_label(b, "🔂 1");
+        gtk_button_set_label(b, "↻ 1");
         gtk_style_context_add_class(ctx, "ctrl-active");
     }
 }
@@ -2571,10 +2646,13 @@ static gboolean on_tick(gpointer d) {
             gtk_range_set_value(GTK_RANGE(g_app.progress_scale), frac);
             gtk_range_set_value(GTK_RANGE(g_app.np_progress_scale), frac);
             int ps = (int)(pos / GST_SECOND), ds = (int)(dur / GST_SECOND);
-            char buf[32];
+            char buf[32], cbuf[16], tbuf[16];
             snprintf(buf, sizeof(buf), "%d:%02d / %d:%02d", ps / 60, ps % 60, ds / 60, ds % 60);
+            snprintf(cbuf, sizeof(cbuf), "%d:%02d", ps / 60, ps % 60);
+            snprintf(tbuf, sizeof(tbuf), "%d:%02d", ds / 60, ds % 60);
             gtk_label_set_text(GTK_LABEL(g_app.time_lbl), buf);
-            gtk_label_set_text(GTK_LABEL(g_app.np_time_lbl), buf);
+            gtk_label_set_text(GTK_LABEL(g_app.np_time_lbl), cbuf);
+            if (g_app.np_time_tot) gtk_label_set_text(GTK_LABEL(g_app.np_time_tot), tbuf);
             update_synced_lyrics(pos / GST_MSECOND);
         }
     }
@@ -2638,6 +2716,9 @@ static void apply_css(void) {
         ".ctrl-btn { background: #161616; color: #ffffff; border-radius: 28px; min-width: 56px; min-height: 54px; font-size: 20px; border: 1px solid #2c2c2c; }"
         ".ctrl-active { background: #ffffff; color: #000000; border-color: #ffffff; }"
         ".play-btn { background: #ffffff; color: #000000; border-radius: 32px; min-width: 64px; min-height: 60px; font-size: 24px; font-weight: bold; border: none; }"
+        ".np-play-btn { background: #ffffff; color: #000000; border-radius: 40px; min-width: 80px; min-height: 80px; font-size: 30px; font-weight: bold; border: none; }"
+        ".np-ctrl-btn { background: transparent; color: #ffffff; border: none; border-radius: 28px; min-width: 58px; min-height: 58px; font-size: 24px; }"
+        ".np-ctrl-active { background: #ffffff; color: #000000; border-radius: 28px; min-width: 58px; min-height: 58px; font-size: 24px; }"
         "scale trough { background-color: #242424; border-radius: 4px; min-height: 6px; }"
         "scale highlight { background-color: #ffffff; border-radius: 4px; min-height: 6px; }"
         "scale slider { background-color: #ffffff; border-radius: 10px; min-width: 18px; min-height: 18px; }"
@@ -3572,49 +3653,33 @@ int main(int argc, char **argv) {
     gtk_stack_add_named(GTK_STACK(g_app.main_stack), det_root, "detail");
 
     /* ==================== PAGE 3: NOW PLAYING ==================== */
+    g_app.np_bg_css = gtk_css_provider_new();
+    gtk_style_context_add_provider_for_screen(gdk_screen_get_default(),
+        GTK_STYLE_PROVIDER(g_app.np_bg_css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
+
     GtkWidget *np_root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_style_context_add_class(gtk_widget_get_style_context(np_root), "np-page");
-    GtkWidget *np_top = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-    gtk_style_context_add_class(gtk_widget_get_style_context(np_top), "mono-top");
-    gtk_widget_set_margin_start(np_top, 12);
-    gtk_widget_set_margin_end(np_top, 12);
-    gtk_widget_set_margin_top(np_top, 10);
-    gtk_widget_set_margin_bottom(np_top, 10);
 
-    GtkWidget *back_btn = gtk_button_new_with_label("↓ Back");
-    gtk_style_context_add_class(gtk_widget_get_style_context(back_btn), "tab-btn");
+    /* Minimal Top Bar: ↓ Back | Quality Pill | ⋯ Menu */
+    GtkWidget *np_top = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_margin_start(np_top, 16);
+    gtk_widget_set_margin_end(np_top, 16);
+    gtk_widget_set_margin_top(np_top, 14);
+    gtk_widget_set_margin_bottom(np_top, 8);
+
+    GtkWidget *back_btn = gtk_button_new_with_label("⌄");
+    gtk_style_context_add_class(gtk_widget_get_style_context(back_btn), "more-btn");
     g_signal_connect(back_btn, "clicked", G_CALLBACK(on_close_np), NULL);
     gtk_box_pack_start(GTK_BOX(np_top), back_btn, FALSE, FALSE, 0);
 
-    GtkWidget *np_t_player = gtk_button_new_with_label("Player");
-    GtkWidget *np_t_lyrics = gtk_button_new_with_label("Lyrics");
-    GtkWidget *np_t_queue = gtk_button_new_with_label("Queue");
-    gtk_style_context_add_class(gtk_widget_get_style_context(np_t_player), "tab-btn");
-    gtk_style_context_add_class(gtk_widget_get_style_context(np_t_lyrics), "tab-btn");
-    gtk_style_context_add_class(gtk_widget_get_style_context(np_t_queue), "tab-btn");
-    gtk_box_pack_start(GTK_BOX(np_top), np_t_player, TRUE, TRUE, 0);
-    gtk_box_pack_start(GTK_BOX(np_top), np_t_lyrics, TRUE, TRUE, 0);
-    gtk_box_pack_start(GTK_BOX(np_top), np_t_queue, TRUE, TRUE, 0);
+    g_app.np_quality_lbl = gtk_label_new("High");
+    gtk_style_context_add_class(gtk_widget_get_style_context(g_app.np_quality_lbl), "qual-btn");
+    gtk_box_pack_start(GTK_BOX(np_top), g_app.np_quality_lbl, TRUE, FALSE, 0);
 
-    GtkWidget *np_radio_btn = gtk_button_new_with_label("📻");
-    gtk_style_context_add_class(gtk_widget_get_style_context(np_radio_btn), "q-btn");
-    g_signal_connect(np_radio_btn, "clicked", G_CALLBACK(on_np_radio_clicked), NULL);
-    gtk_box_pack_end(GTK_BOX(np_top), np_radio_btn, FALSE, FALSE, 0);
-
-    GtkWidget *np_dl_btn = gtk_button_new_with_label("⬇");
-    gtk_style_context_add_class(gtk_widget_get_style_context(np_dl_btn), "q-btn");
-    g_signal_connect(np_dl_btn, "clicked", G_CALLBACK(on_np_dl_clicked), NULL);
-    gtk_box_pack_end(GTK_BOX(np_top), np_dl_btn, FALSE, FALSE, 0);
-
-    GtkWidget *np_pl_btn = gtk_button_new_with_label("+P");
-    gtk_style_context_add_class(gtk_widget_get_style_context(np_pl_btn), "q-btn");
-    g_signal_connect(np_pl_btn, "clicked", G_CALLBACK(on_np_add_pl_clicked), NULL);
-    gtk_box_pack_end(GTK_BOX(np_top), np_pl_btn, FALSE, FALSE, 0);
-
-    g_app.np_like_btn = gtk_button_new_with_label("♡");
-    gtk_style_context_add_class(gtk_widget_get_style_context(g_app.np_like_btn), "like-btn");
-    g_signal_connect(g_app.np_like_btn, "clicked", G_CALLBACK(on_np_like_clicked), NULL);
-    gtk_box_pack_end(GTK_BOX(np_top), g_app.np_like_btn, FALSE, FALSE, 0);
+    GtkWidget *np_more_btn = gtk_button_new_with_label("⋯");
+    gtk_style_context_add_class(gtk_widget_get_style_context(np_more_btn), "more-btn");
+    g_signal_connect(np_more_btn, "clicked", G_CALLBACK(on_np_more_clicked), NULL);
+    gtk_box_pack_end(GTK_BOX(np_top), np_more_btn, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(np_root), np_top, FALSE, FALSE, 0);
 
     g_app.np_stack = gtk_stack_new();
@@ -3622,63 +3687,111 @@ int main(int argc, char **argv) {
     gtk_box_pack_start(GTK_BOX(np_root), g_app.np_stack, TRUE, TRUE, 0);
 
     /* Sub-tab 1: Player */
-    GtkWidget *pl_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
-    gtk_widget_set_margin_start(pl_box, 24);
-    gtk_widget_set_margin_end(pl_box, 24);
-    gtk_widget_set_margin_top(pl_box, 24);
-    gtk_widget_set_margin_bottom(pl_box, 24);
+    GtkWidget *pl_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 16);
+    gtk_widget_set_margin_start(pl_box, 28);
+    gtk_widget_set_margin_end(pl_box, 28);
+    gtk_widget_set_margin_top(pl_box, 12);
+    gtk_widget_set_margin_bottom(pl_box, 12);
 
     g_app.np_big_art = gtk_image_new_from_icon_name("audio-x-generic", GTK_ICON_SIZE_DIALOG);
-    gtk_widget_set_size_request(g_app.np_big_art, 340, 340);
-    gtk_box_pack_start(GTK_BOX(pl_box), g_app.np_big_art, FALSE, FALSE, 12);
+    gtk_widget_set_size_request(g_app.np_big_art, 520, 520);
+    gtk_widget_set_vexpand(g_app.np_big_art, TRUE);
+    gtk_widget_set_halign(g_app.np_big_art, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(g_app.np_big_art, GTK_ALIGN_CENTER);
+    gtk_box_pack_start(GTK_BOX(pl_box), g_app.np_big_art, TRUE, TRUE, 8);
+
+    /* Left-aligned Track Info + Right Heart */
+    GtkWidget *info_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    GtkWidget *info_col = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+    gtk_widget_set_hexpand(info_col, TRUE);
 
     g_app.np_big_title = gtk_label_new("Not Playing");
-    gtk_label_set_line_wrap(GTK_LABEL(g_app.np_big_title), TRUE);
-    gtk_label_set_justify(GTK_LABEL(g_app.np_big_title), GTK_JUSTIFY_CENTER);
+    gtk_label_set_xalign(GTK_LABEL(g_app.np_big_title), 0.0f);
+    gtk_label_set_ellipsize(GTK_LABEL(g_app.np_big_title), PANGO_ELLIPSIZE_END);
     gtk_style_context_add_class(gtk_widget_get_style_context(g_app.np_big_title), "big-title");
-    gtk_box_pack_start(GTK_BOX(pl_box), g_app.np_big_title, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(info_col), g_app.np_big_title, FALSE, FALSE, 0);
 
     g_app.np_big_artist = gtk_label_new("");
+    gtk_label_set_xalign(GTK_LABEL(g_app.np_big_artist), 0.0f);
     gtk_label_set_ellipsize(GTK_LABEL(g_app.np_big_artist), PANGO_ELLIPSIZE_END);
     gtk_style_context_add_class(gtk_widget_get_style_context(g_app.np_big_artist), "big-sub");
-    gtk_box_pack_start(GTK_BOX(pl_box), g_app.np_big_artist, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(info_col), g_app.np_big_artist, FALSE, FALSE, 0);
 
     g_app.np_big_album = gtk_label_new("");
+    gtk_label_set_xalign(GTK_LABEL(g_app.np_big_album), 0.0f);
     gtk_label_set_ellipsize(GTK_LABEL(g_app.np_big_album), PANGO_ELLIPSIZE_END);
     gtk_style_context_add_class(gtk_widget_get_style_context(g_app.np_big_album), "track-sub");
-    gtk_box_pack_start(GTK_BOX(pl_box), g_app.np_big_album, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(info_col), g_app.np_big_album, FALSE, FALSE, 0);
 
-    g_app.np_quality_lbl = gtk_label_new("High");
-    gtk_style_context_add_class(gtk_widget_get_style_context(g_app.np_quality_lbl), "status-lbl");
-    gtk_box_pack_start(GTK_BOX(pl_box), g_app.np_quality_lbl, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(info_row), info_col, TRUE, TRUE, 0);
 
+    g_app.np_like_btn = gtk_button_new_with_label("♡");
+    gtk_style_context_add_class(gtk_widget_get_style_context(g_app.np_like_btn), "like-btn");
+    g_signal_connect(g_app.np_like_btn, "clicked", G_CALLBACK(on_np_like_clicked), NULL);
+    gtk_box_pack_end(GTK_BOX(info_row), g_app.np_like_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(pl_box), info_row, FALSE, FALSE, 0);
+
+    /* Seek Bar + Split Time Labels */
+    GtkWidget *seek_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
     g_app.np_progress_scale = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 0.0, 1.0, 0.01);
     gtk_scale_set_draw_value(GTK_SCALE(g_app.np_progress_scale), FALSE);
-    gtk_box_pack_start(GTK_BOX(pl_box), g_app.np_progress_scale, FALSE, FALSE, 4);
+    gtk_box_pack_start(GTK_BOX(seek_box), g_app.np_progress_scale, FALSE, FALSE, 0);
 
-    g_app.np_time_lbl = gtk_label_new("0:00 / 0:00");
+    GtkWidget *time_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    g_app.np_time_lbl = gtk_label_new("0:00");
+    g_app.np_time_tot = gtk_label_new("0:00");
     gtk_style_context_add_class(gtk_widget_get_style_context(g_app.np_time_lbl), "status-lbl");
-    gtk_box_pack_start(GTK_BOX(pl_box), g_app.np_time_lbl, FALSE, FALSE, 0);
+    gtk_style_context_add_class(gtk_widget_get_style_context(g_app.np_time_tot), "status-lbl");
+    gtk_box_pack_start(GTK_BOX(time_row), g_app.np_time_lbl, FALSE, FALSE, 0);
+    gtk_box_pack_end(GTK_BOX(time_row), g_app.np_time_tot, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(seek_box), time_row, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(pl_box), seek_box, FALSE, FALSE, 0);
 
-    GtkWidget *np_ctrls = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    /* Big Transport Controls */
+    GtkWidget *np_ctrls = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 16);
     gtk_widget_set_halign(np_ctrls, GTK_ALIGN_CENTER);
-    g_app.shuffle_btn = gtk_button_new_with_label("🔀");
+    g_app.shuffle_btn = gtk_button_new_with_label("⇄");
     GtkWidget *np_prev = gtk_button_new_with_label("⏮");
     g_app.np_play_btn = gtk_button_new_with_label("▶");
     GtkWidget *np_next = gtk_button_new_with_label("⏭");
-    g_app.repeat_btn = gtk_button_new_with_label("🔁");
-    gtk_style_context_add_class(gtk_widget_get_style_context(g_app.shuffle_btn), "ctrl-btn");
-    gtk_style_context_add_class(gtk_widget_get_style_context(np_prev), "ctrl-btn");
-    gtk_style_context_add_class(gtk_widget_get_style_context(g_app.np_play_btn), "play-btn");
-    gtk_style_context_add_class(gtk_widget_get_style_context(np_next), "ctrl-btn");
-    gtk_style_context_add_class(gtk_widget_get_style_context(g_app.repeat_btn), "ctrl-btn");
+    g_app.repeat_btn = gtk_button_new_with_label("↻");
+    gtk_style_context_add_class(gtk_widget_get_style_context(g_app.shuffle_btn), "np-ctrl-btn");
+    gtk_style_context_add_class(gtk_widget_get_style_context(np_prev), "np-ctrl-btn");
+    gtk_style_context_add_class(gtk_widget_get_style_context(g_app.np_play_btn), "np-play-btn");
+    gtk_style_context_add_class(gtk_widget_get_style_context(np_next), "np-ctrl-btn");
+    gtk_style_context_add_class(gtk_widget_get_style_context(g_app.repeat_btn), "np-ctrl-btn");
     gtk_box_pack_start(GTK_BOX(np_ctrls), g_app.shuffle_btn, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(np_ctrls), np_prev, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(np_ctrls), g_app.np_play_btn, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(np_ctrls), np_next, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(np_ctrls), g_app.repeat_btn, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(pl_box), np_ctrls, FALSE, FALSE, 12);
+    gtk_box_pack_start(GTK_BOX(pl_box), np_ctrls, FALSE, FALSE, 8);
     gtk_stack_add_named(GTK_STACK(g_app.np_stack), pl_box, "player");
+
+    /* Bottom Action Dock (Player | Lyrics | Queue | EQ) */
+    GtkWidget *np_dock = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    gtk_widget_set_margin_start(np_dock, 20);
+    gtk_widget_set_margin_end(np_dock, 20);
+    gtk_widget_set_margin_top(np_dock, 8);
+    gtk_widget_set_margin_bottom(np_dock, 16);
+    GtkWidget *np_t_player = gtk_button_new_with_label("Player");
+    GtkWidget *np_t_lyrics = gtk_button_new_with_label("Lyrics");
+    GtkWidget *np_t_queue = gtk_button_new_with_label("Queue");
+    GtkWidget *np_t_eq = gtk_button_new_with_label("EQ");
+    g_app.np_dock_btns[0] = np_t_player;
+    g_app.np_dock_btns[1] = np_t_lyrics;
+    g_app.np_dock_btns[2] = np_t_queue;
+    gtk_style_context_add_class(gtk_widget_get_style_context(np_t_player), "sub-btn");
+    gtk_style_context_add_class(gtk_widget_get_style_context(np_t_player), "sub-active");
+    gtk_style_context_add_class(gtk_widget_get_style_context(np_t_lyrics), "sub-btn");
+    gtk_style_context_add_class(gtk_widget_get_style_context(np_t_queue), "sub-btn");
+    gtk_style_context_add_class(gtk_widget_get_style_context(np_t_eq), "sub-btn");
+    g_signal_connect(np_t_eq, "clicked", G_CALLBACK(on_np_open_eq), NULL);
+    gtk_box_pack_start(GTK_BOX(np_dock), np_t_player, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(np_dock), np_t_lyrics, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(np_dock), np_t_queue, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(np_dock), np_t_eq, FALSE, FALSE, 0);
+    gtk_box_pack_end(GTK_BOX(np_root), np_dock, FALSE, FALSE, 0);
 
     /* Sub-tab 2: Lyrics */
     GtkWidget *lyr_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
