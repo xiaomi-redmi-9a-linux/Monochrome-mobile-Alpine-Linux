@@ -865,6 +865,36 @@ static void on_track_more_clicked(GtkButton *btn, gpointer user_data) {
     gtk_popover_popup(GTK_POPOVER(pop));
 }
 
+static GdkPixbuf* round_pixbuf(GdkPixbuf *src, int radius) {
+    if (!src) return NULL;
+    int w = gdk_pixbuf_get_width(src);
+    int h = gdk_pixbuf_get_height(src);
+    cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+    cairo_t *cr = cairo_create(surf);
+    double r = (double)radius;
+    cairo_new_sub_path(cr);
+    cairo_arc(cr, w - r, r, r, -G_PI_2, 0);
+    cairo_arc(cr, w - r, h - r, r, 0, G_PI_2);
+    cairo_arc(cr, r, h - r, r, G_PI_2, G_PI);
+    cairo_arc(cr, r, r, r, G_PI, 3 * G_PI_2);
+    cairo_close_path(cr);
+    cairo_clip(cr);
+    gdk_cairo_set_source_pixbuf(cr, src, 0, 0);
+    cairo_paint(cr);
+    GdkPixbuf *out = gdk_pixbuf_get_from_surface(surf, 0, 0, w, h);
+    cairo_destroy(cr);
+    cairo_surface_destroy(surf);
+    return out;
+}
+
+static void set_btn_icon(GtkWidget *btn, const char *icon_name, int px_size) {
+    GtkWidget *img = gtk_image_new_from_icon_name(icon_name, GTK_ICON_SIZE_BUTTON);
+    gtk_image_set_pixel_size(GTK_IMAGE(img), px_size);
+    gtk_button_set_image(GTK_BUTTON(btn), img);
+    gtk_button_set_label(GTK_BUTTON(btn), NULL);
+    gtk_button_set_always_show_image(GTK_BUTTON(btn), TRUE);
+}
+
 typedef struct {
     GtkWidget *img;
     char *url;
@@ -896,11 +926,15 @@ static gpointer thumb_worker(gpointer data) {
             if (pb) {
                 GdkPixbuf *sc = gdk_pixbuf_scale_simple(pb, 68, 68, GDK_INTERP_BILINEAR);
                 if (sc) {
-                    g_mutex_lock(&g_app.art_mutex);
-                    if (g_app.art_cache && !g_hash_table_contains(g_app.art_cache, tr->url))
-                        g_hash_table_insert(g_app.art_cache, g_strdup(tr->url), g_object_ref(sc));
-                    g_mutex_unlock(&g_app.art_mutex);
-                    tr->pb = sc;
+                    GdkPixbuf *rnd = round_pixbuf(sc, 12);
+                    g_object_unref(sc);
+                    if (rnd) {
+                        g_mutex_lock(&g_app.art_mutex);
+                        if (g_app.art_cache && !g_hash_table_contains(g_app.art_cache, tr->url))
+                            g_hash_table_insert(g_app.art_cache, g_strdup(tr->url), g_object_ref(rnd));
+                        g_mutex_unlock(&g_app.art_mutex);
+                        tr->pb = rnd;
+                    }
                 }
             }
         }
@@ -2302,13 +2336,21 @@ static gboolean on_stream_ready(gpointer data) {
                 gdk_pixbuf_loader_close(loader, NULL);
                 GdkPixbuf *pb = gdk_pixbuf_loader_get_pixbuf(loader);
                 if (pb) {
-                    GdkPixbuf *small = gdk_pixbuf_scale_simple(pb, 76, 76, GDK_INTERP_BILINEAR);
-                    gtk_image_set_from_pixbuf(GTK_IMAGE(g_app.art_img), small);
-                    g_object_unref(small);
+                    GdkPixbuf *small_raw = gdk_pixbuf_scale_simple(pb, 76, 76, GDK_INTERP_BILINEAR);
+                    GdkPixbuf *small = round_pixbuf(small_raw, 14);
+                    g_object_unref(small_raw);
+                    if (small) {
+                        gtk_image_set_from_pixbuf(GTK_IMAGE(g_app.art_img), small);
+                        g_object_unref(small);
+                    }
 
-                    GdkPixbuf *big = gdk_pixbuf_scale_simple(pb, 520, 520, GDK_INTERP_BILINEAR);
-                    gtk_image_set_from_pixbuf(GTK_IMAGE(g_app.np_big_art), big);
-                    g_object_unref(big);
+                    GdkPixbuf *big_raw = gdk_pixbuf_scale_simple(pb, 520, 520, GDK_INTERP_BILINEAR);
+                    GdkPixbuf *big = round_pixbuf(big_raw, 28);
+                    g_object_unref(big_raw);
+                    if (big) {
+                        gtk_image_set_from_pixbuf(GTK_IMAGE(g_app.np_big_art), big);
+                        g_object_unref(big);
+                    }
 
                     if (g_app.np_bg_css) {
                         GdkPixbuf *tiny = gdk_pixbuf_scale_simple(pb, 8, 8, GDK_INTERP_BILINEAR);
@@ -2348,8 +2390,8 @@ static gboolean on_stream_ready(gpointer data) {
                 if (ct && ct->raw_json && ct->raw_json[0] == '{')
                     mono_linux_scrobble_playback(g_app.core, ct->raw_json, 1);
             }
-            gtk_button_set_label(GTK_BUTTON(g_app.play_btn), "⏸");
-            gtk_button_set_label(GTK_BUTTON(g_app.np_play_btn), "⏸");
+            set_btn_icon(g_app.play_btn, "media-playback-pause-symbolic", 24);
+            set_btn_icon(g_app.np_play_btn, "media-playback-pause-symbolic", 32);
             mpris_emit_changed();
             char *st = g_strdup_printf("Playing (%s • %s)",
                 (sr->format && sr->format[0]) ? sr->format : "stream",
@@ -2540,14 +2582,14 @@ static void on_play_pause(GtkButton *b, gpointer d) {
     if (g_app.is_playing) {
         gst_element_set_state(g_app.playbin, GST_STATE_PAUSED);
         g_app.is_playing = FALSE;
-        gtk_button_set_label(GTK_BUTTON(g_app.play_btn), "▶");
-        gtk_button_set_label(GTK_BUTTON(g_app.np_play_btn), "▶");
+        set_btn_icon(g_app.play_btn, "media-playback-start-symbolic", 24);
+        set_btn_icon(g_app.np_play_btn, "media-playback-start-symbolic", 32);
         if (ct && ct->raw_json) mono_linux_scrobble_playback(g_app.core, ct->raw_json, 0);
     } else if (g_app.queue_idx >= 0) {
         gst_element_set_state(g_app.playbin, GST_STATE_PLAYING);
         g_app.is_playing = TRUE;
-        gtk_button_set_label(GTK_BUTTON(g_app.play_btn), "⏸");
-        gtk_button_set_label(GTK_BUTTON(g_app.np_play_btn), "⏸");
+        set_btn_icon(g_app.play_btn, "media-playback-pause-symbolic", 24);
+        set_btn_icon(g_app.np_play_btn, "media-playback-pause-symbolic", 32);
         if (ct && ct->raw_json) mono_linux_scrobble_playback(g_app.core, ct->raw_json, 1);
     }
     mpris_emit_changed();
@@ -2675,8 +2717,8 @@ static gboolean on_gst_bus(GstBus *bus, GstMessage *msg, gpointer d) {
             g_error_free(err);
         }
         g_app.is_playing = FALSE;
-        gtk_button_set_label(GTK_BUTTON(g_app.play_btn), "▶");
-        gtk_button_set_label(GTK_BUTTON(g_app.np_play_btn), "▶");
+        set_btn_icon(g_app.play_btn, "media-playback-start-symbolic", 24);
+        set_btn_icon(g_app.np_play_btn, "media-playback-start-symbolic", 32);
     }
     return TRUE;
 }
@@ -2685,47 +2727,49 @@ static void apply_css(void) {
     GtkCssProvider *css = gtk_css_provider_new();
     gtk_css_provider_load_from_data(css,
         "window, .mono-bg { background-color: #000000; color: #f5f5f5; }"
-        "headerbar, .mono-top { background-color: #000000; border-bottom: 1px solid #1a1a1a; }"
+        "button { background-image: none; box-shadow: none; text-shadow: none; -gtk-icon-shadow: none; outline-style: none; border: none; }"
+        "button:active { opacity: 0.78; }"
+        "headerbar, .mono-top { background-color: #000000; border-bottom: 1px solid #161616; }"
         ".mono-title { font-size: 26px; font-weight: 900; letter-spacing: 0.5px; color: #ffffff; }"
-        ".tab-btn { background: #141414; color: #b0b0b0; border: 1px solid #242424; border-radius: 20px; padding: 11px 14px; font-size: 16px; font-weight: 600; }"
-        ".sub-btn { background: #111111; color: #9c9c9c; border: 1px solid #262626; border-radius: 18px; padding: 9px 14px; font-size: 14px; font-weight: 600; }"
-        ".sub-active { background: #ffffff; color: #000000; border-color: #ffffff; font-weight: 700; }"
-        ".qual-btn { background: #161616; color: #ffffff; border: 1px solid #2c2c2c; border-radius: 16px; padding: 8px 14px; font-size: 14px; font-weight: 700; }"
+        ".tab-btn { background-color: #1c1c1e; color: #e5e5ea; border-radius: 999px; padding: 11px 16px; font-size: 16px; font-weight: 600; }"
+        ".sub-btn { background-color: #18181a; color: #a1a1aa; border-radius: 999px; padding: 9px 16px; font-size: 14px; font-weight: 600; }"
+        ".sub-active { background-color: #ffffff; color: #000000; font-weight: 700; }"
+        ".qual-btn { background-color: #1c1c1e; color: #ffffff; border-radius: 999px; padding: 8px 14px; font-size: 14px; font-weight: 700; }"
         ".section-hdr { font-size: 13px; font-weight: 800; letter-spacing: 1px; color: #9c9c9c; }"
-        "entry { background: #121212; color: #ffffff; border: 1px solid #2a2a2a; border-radius: 16px; padding: 12px 16px; font-size: 18px; }"
+        "entry { background-image: none; box-shadow: none; background-color: #161618; color: #ffffff; border: 1px solid #26262a; border-radius: 16px; padding: 12px 16px; font-size: 18px; }"
         "entry:focus { border-color: #ffffff; }"
-        "list, row { background-color: #000000; border-bottom: 1px solid #141414; }"
-        "row:selected { background-color: #161616; }"
-        ".art-thumb { border-radius: 10px; background-color: #141414; }"
+        "list, row { background-color: #000000; border-bottom: 1px solid #121214; }"
+        "row:selected { background-color: #161618; }"
+        ".art-thumb { border-radius: 12px; background-color: #141416; }"
         ".track-title { font-size: 19px; font-weight: 600; color: #ffffff; }"
         ".queue-active { font-size: 19px; font-weight: 800; color: #ffffff; }"
-        ".track-sub { font-size: 15px; color: #929292; }"
+        ".track-sub { font-size: 15px; color: #8e8e93; }"
         ".big-title { font-size: 26px; font-weight: 800; color: #ffffff; }"
-        ".big-sub { font-size: 19px; font-weight: 600; color: #b8b8b8; }"
-        ".like-btn { background: transparent; color: #888888; border: none; font-size: 24px; padding: 10px; }"
-        ".like-active { background: transparent; color: #ffffff; border: none; font-size: 24px; padding: 10px; }"
-        ".more-btn { background: transparent; color: #a8a8a8; border: none; font-size: 24px; font-weight: bold; padding: 10px 12px; }"
-        ".pop-btn { background: transparent; color: #f5f5f5; border: none; border-radius: 10px; padding: 14px 18px; font-size: 17px; }"
-        ".pop-btn:hover { background: #222222; }"
-        ".q-btn { background: #161616; color: #e0e0e0; border: 1px solid #2c2c2c; border-radius: 12px; font-size: 15px; padding: 8px 12px; }"
-        ".player-bar { background-color: #121212; border: 1px solid #262626; border-radius: 18px; margin: 6px 10px 8px 10px; padding: 12px 14px; }"
-        ".bottom-nav { background-color: #0a0a0a; border-top: 1px solid #1c1c1c; padding: 8px 12px 10px 12px; }"
-        ".nav-btn { background: transparent; color: #7e7e7e; border: none; border-radius: 16px; padding: 12px 8px; font-size: 17px; font-weight: 600; }"
-        ".nav-active { background: #1e1e1e; color: #ffffff; font-weight: 700; }"
-        ".np-page { background: linear-gradient(to bottom, #161616, #000000 55%); }"
-        ".ctrl-btn { background: #161616; color: #ffffff; border-radius: 28px; min-width: 56px; min-height: 54px; font-size: 20px; border: 1px solid #2c2c2c; }"
-        ".ctrl-active { background: #ffffff; color: #000000; border-color: #ffffff; }"
-        ".play-btn { background: #ffffff; color: #000000; border-radius: 32px; min-width: 64px; min-height: 60px; font-size: 24px; font-weight: bold; border: none; }"
-        ".np-play-btn { background: #ffffff; color: #000000; border-radius: 40px; min-width: 80px; min-height: 80px; font-size: 30px; font-weight: bold; border: none; }"
-        ".np-ctrl-btn { background: transparent; color: #ffffff; border: none; border-radius: 28px; min-width: 58px; min-height: 58px; font-size: 24px; }"
-        ".np-ctrl-active { background: #ffffff; color: #000000; border-radius: 28px; min-width: 58px; min-height: 58px; font-size: 24px; }"
-        "scale trough { background-color: #242424; border-radius: 4px; min-height: 6px; }"
-        "scale highlight { background-color: #ffffff; border-radius: 4px; min-height: 6px; }"
-        "scale slider { background-color: #ffffff; border-radius: 10px; min-width: 18px; min-height: 18px; }"
-        "popover { background-color: #161616; border: 1px solid #2a2a2a; border-radius: 14px; }"
-        ".lyric-line { font-size: 21px; color: #6e6e6e; }"
+        ".big-sub { font-size: 19px; font-weight: 600; color: #b8b8be; }"
+        ".like-btn { background-color: transparent; color: #8e8e93; border-radius: 999px; font-size: 24px; padding: 10px; }"
+        ".like-active { background-color: transparent; color: #ffffff; border-radius: 999px; font-size: 24px; padding: 10px; }"
+        ".more-btn { background-color: transparent; color: #c7c7cc; border-radius: 999px; font-size: 24px; font-weight: bold; padding: 10px 12px; }"
+        ".pop-btn { background-color: transparent; color: #f5f5f5; border-radius: 12px; padding: 14px 18px; font-size: 17px; }"
+        ".pop-btn:hover { background-color: #242428; }"
+        ".q-btn { background-color: #1c1c1e; color: #e5e5ea; border-radius: 999px; font-size: 15px; padding: 8px 14px; }"
+        ".player-bar { background-color: #161618; border-radius: 20px; margin: 6px 10px 8px 10px; padding: 12px 14px; }"
+        ".bottom-nav { background-color: #09090b; border-top: 1px solid #18181b; padding: 8px 14px 10px 14px; }"
+        ".nav-btn { background-color: transparent; color: #8e8e93; border-radius: 999px; padding: 12px 10px; font-size: 16px; font-weight: 600; }"
+        ".nav-active { background-color: #222226; color: #ffffff; font-weight: 700; }"
+        ".np-page { background: linear-gradient(to bottom, #161618, #000000 55%); }"
+        ".ctrl-btn { background-color: #242428; color: #ffffff; border-radius: 999px; min-width: 52px; min-height: 52px; }"
+        ".ctrl-active { background-color: #ffffff; color: #000000; }"
+        ".play-btn { background-color: #ffffff; color: #000000; border-radius: 999px; min-width: 60px; min-height: 60px; }"
+        ".np-play-btn { background-color: #ffffff; color: #000000; border-radius: 999px; min-width: 80px; min-height: 80px; }"
+        ".np-ctrl-btn { background-color: transparent; color: #ffffff; border-radius: 999px; min-width: 58px; min-height: 58px; font-size: 22px; }"
+        ".np-ctrl-active { background-color: #26262a; color: #ffffff; border-radius: 999px; min-width: 58px; min-height: 58px; font-size: 22px; }"
+        "scale trough { background-color: #2c2c30; border-radius: 999px; min-height: 6px; }"
+        "scale highlight { background-color: #ffffff; border-radius: 999px; min-height: 6px; }"
+        "scale slider { background-color: #ffffff; border-radius: 999px; min-width: 18px; min-height: 18px; box-shadow: none; }"
+        "popover { background-color: #1c1c1e; border: 1px solid #2c2c30; border-radius: 16px; }"
+        ".lyric-line { font-size: 21px; color: #6e6e73; }"
         ".lyric-active { font-size: 25px; font-weight: 800; color: #ffffff; }"
-        ".status-lbl { font-size: 14px; color: #828282; }",
+        ".status-lbl { font-size: 14px; color: #8e8e93; }",
         -1, NULL);
     gtk_style_context_add_provider_for_screen(gdk_screen_get_default(),
         GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
@@ -3376,8 +3420,8 @@ static void mpris_method_call(GDBusConnection *conn, const char *sender, const c
     else if (strcmp(method, "Stop") == 0) {
         gst_element_set_state(g_app.playbin, GST_STATE_NULL);
         g_app.is_playing = FALSE;
-        gtk_button_set_label(GTK_BUTTON(g_app.play_btn), "▶");
-        gtk_button_set_label(GTK_BUTTON(g_app.np_play_btn), "▶");
+        set_btn_icon(g_app.play_btn, "media-playback-start-symbolic", 24);
+        set_btn_icon(g_app.np_play_btn, "media-playback-start-symbolic", 32);
         mpris_emit_changed();
     } else if (strcmp(method, "Next") == 0) on_next(NULL, NULL);
     else if (strcmp(method, "Previous") == 0) on_prev(NULL, NULL);
@@ -3504,7 +3548,8 @@ int main(int argc, char **argv) {
     g_signal_connect(g_app.quality_btn, "clicked", G_CALLBACK(on_quality_cycle), NULL);
     gtk_box_pack_end(GTK_BOX(hdr), g_app.quality_btn, FALSE, FALSE, 4);
 
-    GtkWidget *gear_btn = gtk_button_new_with_label("⚙");
+    GtkWidget *gear_btn = gtk_button_new();
+    set_btn_icon(gear_btn, "emblem-system-symbolic", 20);
     gtk_style_context_add_class(gtk_widget_get_style_context(gear_btn), "q-btn");
     g_signal_connect(gear_btn, "clicked", G_CALLBACK(on_open_extras), NULL);
     gtk_box_pack_end(GTK_BOX(hdr), gear_btn, FALSE, FALSE, 2);
@@ -3563,10 +3608,14 @@ int main(int argc, char **argv) {
     gtk_box_pack_start(GTK_BOX(pmeta), g_app.time_lbl, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(pinfo), pmeta, TRUE, TRUE, 0);
 
-    GtkWidget *expand_btn = gtk_button_new_with_label("▲");
-    GtkWidget *prev_btn = gtk_button_new_with_label("⏮");
-    g_app.play_btn = gtk_button_new_with_label("▶");
-    GtkWidget *next_btn = gtk_button_new_with_label("⏭");
+    GtkWidget *expand_btn = gtk_button_new();
+    GtkWidget *prev_btn = gtk_button_new();
+    g_app.play_btn = gtk_button_new();
+    GtkWidget *next_btn = gtk_button_new();
+    set_btn_icon(expand_btn, "go-up-symbolic", 22);
+    set_btn_icon(prev_btn, "media-skip-backward-symbolic", 22);
+    set_btn_icon(g_app.play_btn, "media-playback-start-symbolic", 24);
+    set_btn_icon(next_btn, "media-skip-forward-symbolic", 22);
     gtk_style_context_add_class(gtk_widget_get_style_context(expand_btn), "ctrl-btn");
     gtk_style_context_add_class(gtk_widget_get_style_context(prev_btn), "ctrl-btn");
     gtk_style_context_add_class(gtk_widget_get_style_context(g_app.play_btn), "play-btn");
@@ -3583,9 +3632,9 @@ int main(int argc, char **argv) {
     /* Bottom Navigation Bar (Android Monochrome 3-tab layout) */
     GtkWidget *bnav = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
     gtk_style_context_add_class(gtk_widget_get_style_context(bnav), "bottom-nav");
-    GtkWidget *b_home = gtk_button_new_with_label("🏠  Home");
-    GtkWidget *b_search = gtk_button_new_with_label("🔍  Search");
-    GtkWidget *b_lib = gtk_button_new_with_label("📚  Library");
+    GtkWidget *b_home = gtk_button_new_with_label("Home");
+    GtkWidget *b_search = gtk_button_new_with_label("Search");
+    GtkWidget *b_lib = gtk_button_new_with_label("Library");
     g_app.tab_btns[0] = b_home;
     g_app.tab_btns[1] = b_search;
     g_app.tab_btns[2] = b_lib;
@@ -3751,10 +3800,13 @@ int main(int argc, char **argv) {
     GtkWidget *np_ctrls = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 16);
     gtk_widget_set_halign(np_ctrls, GTK_ALIGN_CENTER);
     g_app.shuffle_btn = gtk_button_new_with_label("⇄");
-    GtkWidget *np_prev = gtk_button_new_with_label("⏮");
-    g_app.np_play_btn = gtk_button_new_with_label("▶");
-    GtkWidget *np_next = gtk_button_new_with_label("⏭");
+    GtkWidget *np_prev = gtk_button_new();
+    g_app.np_play_btn = gtk_button_new();
+    GtkWidget *np_next = gtk_button_new();
     g_app.repeat_btn = gtk_button_new_with_label("↻");
+    set_btn_icon(np_prev, "media-skip-backward-symbolic", 28);
+    set_btn_icon(g_app.np_play_btn, "media-playback-start-symbolic", 32);
+    set_btn_icon(np_next, "media-skip-forward-symbolic", 28);
     gtk_style_context_add_class(gtk_widget_get_style_context(g_app.shuffle_btn), "np-ctrl-btn");
     gtk_style_context_add_class(gtk_widget_get_style_context(np_prev), "np-ctrl-btn");
     gtk_style_context_add_class(gtk_widget_get_style_context(g_app.np_play_btn), "np-play-btn");
