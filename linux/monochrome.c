@@ -484,6 +484,7 @@ typedef struct {
     guint mpris_owner_id;
     gboolean eq_updating;
     GtkWidget *extras_stack;
+    GtkWidget *extras_tab_btns[3];
     GtkWidget *acc_box;
     GtkWidget *scr_box;
     GtkWidget *eq_box;
@@ -2540,9 +2541,11 @@ static void on_np_subtab(GtkButton *b, gpointer name) {
     }
 }
 
+static void on_extras_subtab(GtkButton *b, gpointer name);
+
 static void on_np_open_eq(GtkButton *b, gpointer d) {
     on_open_extras(NULL, NULL);
-    gtk_stack_set_visible_child_name(GTK_STACK(g_app.extras_stack), "eq");
+    on_extras_subtab(NULL, (gpointer)"eq");
 }
 
 static void on_np_more_clicked(GtkButton *btn, gpointer d) {
@@ -3333,6 +3336,8 @@ static void on_open_extras(GtkButton *b, gpointer d) {
     refresh_account_ui();
     refresh_scrobble_ui();
     build_eq_ui();
+    const char *cur = gtk_stack_get_visible_child_name(GTK_STACK(g_app.extras_stack));
+    on_extras_subtab(NULL, (gpointer)(cur ? cur : "account"));
     gtk_stack_set_visible_child_name(GTK_STACK(g_app.main_stack), "extras");
 }
 
@@ -3341,7 +3346,15 @@ static void on_close_extras(GtkButton *b, gpointer d) {
 }
 
 static void on_extras_subtab(GtkButton *b, gpointer name) {
-    gtk_stack_set_visible_child_name(GTK_STACK(g_app.extras_stack), (const char*)name);
+    const char *n = (const char*)name;
+    gtk_stack_set_visible_child_name(GTK_STACK(g_app.extras_stack), n);
+    int idx = (strcmp(n, "account") == 0) ? 0 : (strcmp(n, "scrobble") == 0 ? 1 : 2);
+    for (int i = 0; i < 3; i++) {
+        if (!g_app.extras_tab_btns[i]) continue;
+        GtkStyleContext *ctx = gtk_widget_get_style_context(g_app.extras_tab_btns[i]);
+        if (i == idx) gtk_style_context_add_class(ctx, "sub-active");
+        else gtk_style_context_remove_class(ctx, "sub-active");
+    }
 }
 
 /* ==================== MPRIS2 D-BUS MEDIA CONTROLS ==================== */
@@ -3931,9 +3944,13 @@ int main(int argc, char **argv) {
     GtkWidget *ex_t_acc = gtk_button_new_with_label("Account");
     GtkWidget *ex_t_scr = gtk_button_new_with_label("Scrobble");
     GtkWidget *ex_t_eq = gtk_button_new_with_label("Equalizer");
-    gtk_style_context_add_class(gtk_widget_get_style_context(ex_t_acc), "tab-btn");
-    gtk_style_context_add_class(gtk_widget_get_style_context(ex_t_scr), "tab-btn");
-    gtk_style_context_add_class(gtk_widget_get_style_context(ex_t_eq), "tab-btn");
+    g_app.extras_tab_btns[0] = ex_t_acc;
+    g_app.extras_tab_btns[1] = ex_t_scr;
+    g_app.extras_tab_btns[2] = ex_t_eq;
+    gtk_style_context_add_class(gtk_widget_get_style_context(ex_t_acc), "sub-btn");
+    gtk_style_context_add_class(gtk_widget_get_style_context(ex_t_acc), "sub-active");
+    gtk_style_context_add_class(gtk_widget_get_style_context(ex_t_scr), "sub-btn");
+    gtk_style_context_add_class(gtk_widget_get_style_context(ex_t_eq), "sub-btn");
     gtk_box_pack_start(GTK_BOX(ex_top), ex_t_acc, TRUE, TRUE, 0);
     gtk_box_pack_start(GTK_BOX(ex_top), ex_t_scr, TRUE, TRUE, 0);
     gtk_box_pack_start(GTK_BOX(ex_top), ex_t_eq, TRUE, TRUE, 0);
