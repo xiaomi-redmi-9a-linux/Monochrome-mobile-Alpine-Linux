@@ -891,7 +891,7 @@ static gpointer thumb_worker(gpointer data) {
             gdk_pixbuf_loader_close(loader, NULL);
             GdkPixbuf *pb = gdk_pixbuf_loader_get_pixbuf(loader);
             if (pb) {
-                GdkPixbuf *sc = gdk_pixbuf_scale_simple(pb, 48, 48, GDK_INTERP_BILINEAR);
+                GdkPixbuf *sc = gdk_pixbuf_scale_simple(pb, 68, 68, GDK_INTERP_BILINEAR);
                 if (sc) {
                     g_mutex_lock(&g_app.art_mutex);
                     if (g_app.art_cache && !g_hash_table_contains(g_app.art_cache, tr->url))
@@ -927,11 +927,11 @@ static void load_thumb_into(GtkWidget *img, const char *url) {
 }
 
 static void add_track_row(GtkWidget *list_box, GPtrArray *pool, int idx, TrackItem *t, gboolean allow_pl_remove) {
-    GtkWidget *row_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    GtkWidget *row_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 14);
     gtk_widget_set_margin_start(row_box, 14);
-    gtk_widget_set_margin_end(row_box, 8);
-    gtk_widget_set_margin_top(row_box, 8);
-    gtk_widget_set_margin_bottom(row_box, 8);
+    gtk_widget_set_margin_end(row_box, 10);
+    gtk_widget_set_margin_top(row_box, 12);
+    gtk_widget_set_margin_bottom(row_box, 12);
 
     RowAction *ra = g_new0(RowAction, 1);
     ra->kind = ROW_TRACK;
@@ -939,8 +939,8 @@ static void add_track_row(GtkWidget *list_box, GPtrArray *pool, int idx, TrackIt
     ra->track_pool = pool;
     g_object_set_data_full(G_OBJECT(row_box), "row-action", ra, (GDestroyNotify)g_free);
 
-    GtkWidget *art_img = gtk_image_new_from_icon_name("audio-x-generic", GTK_ICON_SIZE_DND);
-    gtk_widget_set_size_request(art_img, 48, 48);
+    GtkWidget *art_img = gtk_image_new_from_icon_name("audio-x-generic", GTK_ICON_SIZE_DIALOG);
+    gtk_widget_set_size_request(art_img, 68, 68);
     gtk_style_context_add_class(gtk_widget_get_style_context(art_img), "art-thumb");
     if (idx < 25 && t->artwork && t->artwork[0])
         load_thumb_into(art_img, t->artwork);
@@ -2299,11 +2299,11 @@ static gboolean on_stream_ready(gpointer data) {
                 gdk_pixbuf_loader_close(loader, NULL);
                 GdkPixbuf *pb = gdk_pixbuf_loader_get_pixbuf(loader);
                 if (pb) {
-                    GdkPixbuf *small = gdk_pixbuf_scale_simple(pb, 68, 68, GDK_INTERP_BILINEAR);
+                    GdkPixbuf *small = gdk_pixbuf_scale_simple(pb, 76, 76, GDK_INTERP_BILINEAR);
                     gtk_image_set_from_pixbuf(GTK_IMAGE(g_app.art_img), small);
                     g_object_unref(small);
 
-                    GdkPixbuf *big = gdk_pixbuf_scale_simple(pb, 260, 260, GDK_INTERP_BILINEAR);
+                    GdkPixbuf *big = gdk_pixbuf_scale_simple(pb, 340, 340, GDK_INTERP_BILINEAR);
                     gtk_image_set_from_pixbuf(GTK_IMAGE(g_app.np_big_art), big);
                     g_object_unref(big);
                 }
@@ -2608,43 +2608,43 @@ static void apply_css(void) {
     gtk_css_provider_load_from_data(css,
         "window, .mono-bg { background-color: #000000; color: #f5f5f5; }"
         "headerbar, .mono-top { background-color: #000000; border-bottom: 1px solid #1a1a1a; }"
-        ".mono-title { font-size: 22px; font-weight: 900; letter-spacing: 0.5px; color: #ffffff; }"
-        ".tab-btn { background: #141414; color: #b0b0b0; border: 1px solid #242424; border-radius: 18px; padding: 8px 12px; font-size: 13px; font-weight: 600; }"
-        ".sub-btn { background: #111111; color: #8c8c8c; border: 1px solid #222222; border-radius: 16px; padding: 6px 8px; font-size: 11px; font-weight: 600; }"
+        ".mono-title { font-size: 26px; font-weight: 900; letter-spacing: 0.5px; color: #ffffff; }"
+        ".tab-btn { background: #141414; color: #b0b0b0; border: 1px solid #242424; border-radius: 20px; padding: 11px 14px; font-size: 16px; font-weight: 600; }"
+        ".sub-btn { background: #111111; color: #9c9c9c; border: 1px solid #262626; border-radius: 18px; padding: 9px 14px; font-size: 14px; font-weight: 600; }"
         ".sub-active { background: #ffffff; color: #000000; border-color: #ffffff; font-weight: 700; }"
-        ".qual-btn { background: #161616; color: #ffffff; border: 1px solid #2c2c2c; border-radius: 14px; padding: 5px 11px; font-size: 11px; font-weight: 700; }"
-        ".section-hdr { font-size: 11px; font-weight: 800; letter-spacing: 1px; color: #8c8c8c; }"
-        "entry { background: #121212; color: #ffffff; border: 1px solid #262626; border-radius: 14px; padding: 10px 14px; font-size: 15px; }"
+        ".qual-btn { background: #161616; color: #ffffff; border: 1px solid #2c2c2c; border-radius: 16px; padding: 8px 14px; font-size: 14px; font-weight: 700; }"
+        ".section-hdr { font-size: 13px; font-weight: 800; letter-spacing: 1px; color: #9c9c9c; }"
+        "entry { background: #121212; color: #ffffff; border: 1px solid #2a2a2a; border-radius: 16px; padding: 12px 16px; font-size: 18px; }"
         "entry:focus { border-color: #ffffff; }"
-        "list, row { background-color: #000000; border-bottom: 1px solid #121212; }"
+        "list, row { background-color: #000000; border-bottom: 1px solid #141414; }"
         "row:selected { background-color: #161616; }"
-        ".art-thumb { border-radius: 8px; background-color: #141414; }"
-        ".track-title { font-size: 15px; font-weight: 600; color: #ffffff; }"
-        ".queue-active { font-size: 15px; font-weight: 800; color: #ffffff; }"
-        ".track-sub { font-size: 12px; color: #8a8a8a; }"
-        ".big-title { font-size: 22px; font-weight: 800; color: #ffffff; }"
-        ".big-sub { font-size: 15px; font-weight: 600; color: #b3b3b3; }"
-        ".like-btn { background: transparent; color: #7a7a7a; border: none; font-size: 19px; padding: 6px; }"
-        ".like-active { background: transparent; color: #ffffff; border: none; font-size: 19px; padding: 6px; }"
-        ".more-btn { background: transparent; color: #9a9a9a; border: none; font-size: 20px; font-weight: bold; padding: 6px 8px; }"
-        ".pop-btn { background: transparent; color: #f5f5f5; border: none; border-radius: 8px; padding: 10px 14px; font-size: 14px; }"
+        ".art-thumb { border-radius: 10px; background-color: #141414; }"
+        ".track-title { font-size: 19px; font-weight: 600; color: #ffffff; }"
+        ".queue-active { font-size: 19px; font-weight: 800; color: #ffffff; }"
+        ".track-sub { font-size: 15px; color: #929292; }"
+        ".big-title { font-size: 26px; font-weight: 800; color: #ffffff; }"
+        ".big-sub { font-size: 19px; font-weight: 600; color: #b8b8b8; }"
+        ".like-btn { background: transparent; color: #888888; border: none; font-size: 24px; padding: 10px; }"
+        ".like-active { background: transparent; color: #ffffff; border: none; font-size: 24px; padding: 10px; }"
+        ".more-btn { background: transparent; color: #a8a8a8; border: none; font-size: 24px; font-weight: bold; padding: 10px 12px; }"
+        ".pop-btn { background: transparent; color: #f5f5f5; border: none; border-radius: 10px; padding: 14px 18px; font-size: 17px; }"
         ".pop-btn:hover { background: #222222; }"
-        ".q-btn { background: #161616; color: #d0d0d0; border: 1px solid #282828; border-radius: 10px; font-size: 12px; padding: 5px 9px; }"
-        ".player-bar { background-color: #121212; border: 1px solid #242424; border-radius: 16px; margin: 4px 10px 6px 10px; padding: 8px 12px; }"
-        ".bottom-nav { background-color: #0a0a0a; border-top: 1px solid #1a1a1a; padding: 6px 12px 8px 12px; }"
-        ".nav-btn { background: transparent; color: #777777; border: none; border-radius: 14px; padding: 8px 6px; font-size: 13px; font-weight: 600; }"
-        ".nav-active { background: #1c1c1c; color: #ffffff; font-weight: 700; }"
+        ".q-btn { background: #161616; color: #e0e0e0; border: 1px solid #2c2c2c; border-radius: 12px; font-size: 15px; padding: 8px 12px; }"
+        ".player-bar { background-color: #121212; border: 1px solid #262626; border-radius: 18px; margin: 6px 10px 8px 10px; padding: 12px 14px; }"
+        ".bottom-nav { background-color: #0a0a0a; border-top: 1px solid #1c1c1c; padding: 8px 12px 10px 12px; }"
+        ".nav-btn { background: transparent; color: #7e7e7e; border: none; border-radius: 16px; padding: 12px 8px; font-size: 17px; font-weight: 600; }"
+        ".nav-active { background: #1e1e1e; color: #ffffff; font-weight: 700; }"
         ".np-page { background: linear-gradient(to bottom, #161616, #000000 55%); }"
-        ".ctrl-btn { background: #161616; color: #ffffff; border-radius: 24px; min-width: 48px; min-height: 46px; font-size: 16px; border: 1px solid #282828; }"
+        ".ctrl-btn { background: #161616; color: #ffffff; border-radius: 28px; min-width: 56px; min-height: 54px; font-size: 20px; border: 1px solid #2c2c2c; }"
         ".ctrl-active { background: #ffffff; color: #000000; border-color: #ffffff; }"
-        ".play-btn { background: #ffffff; color: #000000; border-radius: 28px; min-width: 56px; min-height: 52px; font-size: 20px; font-weight: bold; border: none; }"
-        "scale trough { background-color: #242424; border-radius: 4px; min-height: 4px; }"
-        "scale highlight { background-color: #ffffff; border-radius: 4px; min-height: 4px; }"
-        "scale slider { background-color: #ffffff; border-radius: 8px; min-width: 14px; min-height: 14px; }"
+        ".play-btn { background: #ffffff; color: #000000; border-radius: 32px; min-width: 64px; min-height: 60px; font-size: 24px; font-weight: bold; border: none; }"
+        "scale trough { background-color: #242424; border-radius: 4px; min-height: 6px; }"
+        "scale highlight { background-color: #ffffff; border-radius: 4px; min-height: 6px; }"
+        "scale slider { background-color: #ffffff; border-radius: 10px; min-width: 18px; min-height: 18px; }"
         "popover { background-color: #161616; border: 1px solid #2a2a2a; border-radius: 14px; }"
-        ".lyric-line { font-size: 17px; color: #6e6e6e; }"
-        ".lyric-active { font-size: 20px; font-weight: 800; color: #ffffff; }"
-        ".status-lbl { font-size: 11px; color: #7a7a7a; }",
+        ".lyric-line { font-size: 21px; color: #6e6e6e; }"
+        ".lyric-active { font-size: 25px; font-weight: 800; color: #ffffff; }"
+        ".status-lbl { font-size: 14px; color: #828282; }",
         -1, NULL);
     gtk_style_context_add_provider_for_screen(gdk_screen_get_default(),
         GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
@@ -3429,8 +3429,11 @@ int main(int argc, char **argv) {
     gtk_box_pack_end(GTK_BOX(g_app.search_box), go_btn, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(top), g_app.search_box, FALSE, FALSE, 0);
 
-    g_app.sub_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
-    gtk_box_pack_start(GTK_BOX(top), g_app.sub_bar, FALSE, FALSE, 0);
+    GtkWidget *sub_scroll = gtk_scrolled_window_new(NULL, NULL);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(sub_scroll), GTK_POLICY_AUTOMATIC, GTK_POLICY_NEVER);
+    g_app.sub_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_container_add(GTK_CONTAINER(sub_scroll), g_app.sub_bar);
+    gtk_box_pack_start(GTK_BOX(top), sub_scroll, FALSE, FALSE, 2);
     gtk_box_pack_start(GTK_BOX(browse_root), top, FALSE, FALSE, 0);
 
     GtkWidget *scroll = gtk_scrolled_window_new(NULL, NULL);
@@ -3447,7 +3450,7 @@ int main(int argc, char **argv) {
 
     GtkWidget *pinfo = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
     g_app.art_img = gtk_image_new_from_icon_name("audio-x-generic", GTK_ICON_SIZE_DIALOG);
-    gtk_widget_set_size_request(g_app.art_img, 68, 68);
+    gtk_widget_set_size_request(g_app.art_img, 76, 76);
     gtk_box_pack_start(GTK_BOX(pinfo), g_app.art_img, FALSE, FALSE, 0);
 
     GtkWidget *pmeta = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
@@ -3617,7 +3620,7 @@ int main(int argc, char **argv) {
     gtk_widget_set_margin_bottom(pl_box, 24);
 
     g_app.np_big_art = gtk_image_new_from_icon_name("audio-x-generic", GTK_ICON_SIZE_DIALOG);
-    gtk_widget_set_size_request(g_app.np_big_art, 260, 260);
+    gtk_widget_set_size_request(g_app.np_big_art, 340, 340);
     gtk_box_pack_start(GTK_BOX(pl_box), g_app.np_big_art, FALSE, FALSE, 12);
 
     g_app.np_big_title = gtk_label_new("Not Playing");
