@@ -3231,9 +3231,18 @@ static GVariant* mpris_build_metadata(void) {
     TrackItem *t = (g_app.queue && g_app.queue_idx >= 0 && g_app.queue_idx < (int)g_app.queue->len)
         ? (TrackItem*)g_ptr_array_index(g_app.queue, g_app.queue_idx) : NULL;
     if (t) {
-        char *tid = g_strdup_printf("/org/mpris/MediaPlayer2/Track/%s", (t->id && t->id[0]) ? t->id : "0");
-        g_variant_builder_add(&b, "{sv}", "mpris:trackid", g_variant_new_object_path(tid));
-        g_free(tid);
+        GString *clean_id = g_string_new("/org/mpris/MediaPlayer2/Track/");
+        if (t->id && t->id[0]) {
+            for (const char *p = t->id; *p; p++) {
+                char c = *p;
+                if (g_ascii_isalnum(c) || c == '_') g_string_append_c(clean_id, c);
+                else g_string_append_c(clean_id, '_');
+            }
+        } else {
+            g_string_append_c(clean_id, '0');
+        }
+        g_variant_builder_add(&b, "{sv}", "mpris:trackid", g_variant_new_object_path(clean_id->str));
+        g_string_free(clean_id, TRUE);
         if (t->title && t->title[0])
             g_variant_builder_add(&b, "{sv}", "xesam:title", g_variant_new_string(t->title));
         if (t->artist && t->artist[0]) {
