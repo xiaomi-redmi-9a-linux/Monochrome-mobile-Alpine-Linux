@@ -464,6 +464,8 @@ typedef struct {
     GtkWidget *queue_hdr_lbl;
 
     /* Data pools */
+    GHashTable *art_cache;
+    GMutex art_mutex;
     GPtrArray *search_tracks;
     GPtrArray *search_albums;
     GPtrArray *search_artists;
@@ -860,12 +862,76 @@ static void on_track_more_clicked(GtkButton *btn, gpointer user_data) {
     gtk_popover_popup(GTK_POPOVER(pop));
 }
 
+typedef struct {
+    GtkWidget *img;
+    char *url;
+    GdkPixbuf *pb;
+} ThumbReq;
+
+static gboolean on_thumb_ready(gpointer data) {
+    ThumbReq *tr = (ThumbReq*)data;
+    if (tr->img) {
+        g_object_remove_weak_pointer(G_OBJECT(tr->img), (gpointer*)&tr->img);
+        if (tr->pb && GTK_IS_IMAGE(tr->img))
+            gtk_image_set_from_pixbuf(GTK_IMAGE(tr->img), tr->pb);
+    }
+    if (tr->pb) g_object_unref(tr->pb);
+    g_free(tr->url);
+    g_free(tr);
+    return FALSE;
+}
+
+static gpointer thumb_worker(gpointer data) {
+    ThumbReq *tr = (ThumbReq*)data;
+    size_t len = 0;
+    uint8_t *bytes = mono_linux_fetch_url(tr->url, &len);
+    if (bytes && len > 0) {
+        GdkPixbufLoader *loader = gdk_pixbuf_loader_new();
+        if (gdk_pixbuf_loader_write(loader, bytes, len, NULL)) {
+            gdk_pixbuf_loader_close(loader, NULL);
+            GdkPixbuf *pb = gdk_pixbuf_loader_get_pixbuf(loader);
+            if (pb) {
+                GdkPixbuf *sc = gdk_pixbuf_scale_simple(pb, 48, 48, GDK_INTERP_BILINEAR);
+                if (sc) {
+                    g_mutex_lock(&g_app.art_mutex);
+                    if (g_app.art_cache && !g_hash_table_contains(g_app.art_cache, tr->url))
+                        g_hash_table_insert(g_app.art_cache, g_strdup(tr->url), g_object_ref(sc));
+                    g_mutex_unlock(&g_app.art_mutex);
+                    tr->pb = sc;
+                }
+            }
+        }
+        g_object_unref(loader);
+    }
+    if (bytes) mono_linux_free_bytes(bytes, len);
+    g_idle_add(on_thumb_ready, tr);
+    return NULL;
+}
+
+static void load_thumb_into(GtkWidget *img, const char *url) {
+    if (!url || strncmp(url, "http", 4) != 0) return;
+    g_mutex_lock(&g_app.art_mutex);
+    GdkPixbuf *cached = g_app.art_cache ? (GdkPixbuf*)g_hash_table_lookup(g_app.art_cache, url) : NULL;
+    if (cached) {
+        gtk_image_set_from_pixbuf(GTK_IMAGE(img), cached);
+        g_mutex_unlock(&g_app.art_mutex);
+        return;
+    }
+    g_mutex_unlock(&g_app.art_mutex);
+
+    ThumbReq *tr = g_new0(ThumbReq, 1);
+    tr->img = img;
+    tr->url = g_strdup(url);
+    g_object_add_weak_pointer(G_OBJECT(img), (gpointer*)&tr->img);
+    g_thread_new("mono-thumb", thumb_worker, tr);
+}
+
 static void add_track_row(GtkWidget *list_box, GPtrArray *pool, int idx, TrackItem *t, gboolean allow_pl_remove) {
-    GtkWidget *row_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
-    gtk_widget_set_margin_start(row_box, 12);
+    GtkWidget *row_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    gtk_widget_set_margin_start(row_box, 14);
     gtk_widget_set_margin_end(row_box, 8);
-    gtk_widget_set_margin_top(row_box, 9);
-    gtk_widget_set_margin_bottom(row_box, 9);
+    gtk_widget_set_margin_top(row_box, 8);
+    gtk_widget_set_margin_bottom(row_box, 8);
 
     RowAction *ra = g_new0(RowAction, 1);
     ra->kind = ROW_TRACK;
@@ -873,10 +939,12 @@ static void add_track_row(GtkWidget *list_box, GPtrArray *pool, int idx, TrackIt
     ra->track_pool = pool;
     g_object_set_data_full(G_OBJECT(row_box), "row-action", ra, (GDestroyNotify)g_free);
 
-    GtkWidget *art_badge = gtk_label_new("♫");
-    gtk_widget_set_size_request(art_badge, 44, 44);
-    gtk_style_context_add_class(gtk_widget_get_style_context(art_badge), "art-badge");
-    gtk_box_pack_start(GTK_BOX(row_box), art_badge, FALSE, FALSE, 0);
+    GtkWidget *art_img = gtk_image_new_from_icon_name("audio-x-generic", GTK_ICON_SIZE_DND);
+    gtk_widget_set_size_request(art_img, 48, 48);
+    gtk_style_context_add_class(gtk_widget_get_style_context(art_img), "art-thumb");
+    if (idx < 25 && t->artwork && t->artwork[0])
+        load_thumb_into(art_img, t->artwork);
+    gtk_box_pack_start(GTK_BOX(row_box), art_img, FALSE, FALSE, 0);
 
     GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
     gtk_widget_set_hexpand(vbox, TRUE);
@@ -1121,7 +1189,12 @@ static void render_library_view(AppState *app) {
     const char *ve = NULL;
 
     clear_container(app->list_box);
-    if (app->library_filter == 0 || app->library_filter == 3) {
+    if (app->library_filter == 3) {
+        mono_linux_free_str(json);
+        load_playlists_tab(app);
+        return;
+    }
+    if (app->library_filter == 0 || app->library_filter == 4) {
         const char *key = (app->library_filter == 0) ? "liked" : "history";
         const char *vs = json_obj_find_val(json, end, key, &ve);
         GPtrArray *arr = parse_tracks_array(vs, ve);
@@ -1945,11 +2018,12 @@ static void on_library_filter_btn(GtkButton *b, gpointer val) {
 }
 
 static void update_active_tab_ui(AppState *app) {
-    for (int i = 0; i < 4; i++) {
+    int active = (app->current_tab == 1) ? 0 : (app->current_tab == 0 ? 1 : 2);
+    for (int i = 0; i < 3; i++) {
         if (!app->tab_btns[i]) continue;
         GtkStyleContext *ctx = gtk_widget_get_style_context(app->tab_btns[i]);
-        if (i == app->current_tab) gtk_style_context_add_class(ctx, "tab-active");
-        else gtk_style_context_remove_class(ctx, "tab-active");
+        if (i == active) gtk_style_context_add_class(ctx, "nav-active");
+        else gtk_style_context_remove_class(ctx, "nav-active");
     }
 }
 
@@ -1979,8 +2053,8 @@ static void rebuild_sub_bar(AppState *app) {
         }
         gtk_widget_show_all(app->sub_bar);
     } else if (app->current_tab == 2) {
-        const char *labels[] = { "Liked", "Albums", "Artists", "History", "Downloads" };
-        for (int i = 0; i < 5; i++) {
+        const char *labels[] = { "Liked", "Albums", "Artists", "Playlists", "History", "Downloads" };
+        for (int i = 0; i < 6; i++) {
             GtkWidget *btn = gtk_button_new_with_label(labels[i]);
             GtkStyleContext *ctx = gtk_widget_get_style_context(btn);
             gtk_style_context_add_class(ctx, "sub-btn");
@@ -2532,43 +2606,45 @@ static gboolean on_gst_bus(GstBus *bus, GstMessage *msg, gpointer d) {
 static void apply_css(void) {
     GtkCssProvider *css = gtk_css_provider_new();
     gtk_css_provider_load_from_data(css,
-        "window, .mono-bg { background-color: #0b0b0f; color: #f5f5f7; }"
-        "headerbar, .mono-top { background: linear-gradient(to bottom, #16161f, #0f0f15); border-bottom: 1px solid #22222e; }"
-        ".mono-title { font-size: 21px; font-weight: 800; letter-spacing: 1px; color: #ffffff; }"
-        ".tab-btn { background: #171720; color: #a0a0b0; border: 1px solid #262634; border-radius: 18px; padding: 9px 10px; font-size: 13px; font-weight: 600; }"
-        ".tab-active { background: #ffffff; color: #0b0b0f; border-color: #ffffff; font-weight: 700; }"
-        ".sub-btn { background: #14141c; color: #9c9cac; border: 1px solid #252533; border-radius: 16px; padding: 6px 10px; font-size: 12px; font-weight: 600; }"
-        ".sub-active { background: #173426; color: #6ee7b7; border-color: #2f6e50; }"
-        ".qual-btn { background: #173426; color: #6ee7b7; border: 1px solid #2f6e50; border-radius: 14px; padding: 5px 11px; font-size: 12px; font-weight: 700; }"
-        ".section-hdr { font-size: 11px; font-weight: 800; letter-spacing: 1px; color: #6ee7b7; }"
-        "entry { background: #16161f; color: #ffffff; border: 1px solid #2d2d3d; border-radius: 14px; padding: 10px 14px; font-size: 15px; }"
-        "entry:focus { border-color: #6ee7b7; }"
-        "list, row { background-color: #0b0b0f; border-bottom: 1px solid #16161f; }"
-        "row:selected { background-color: #191924; }"
-        ".art-badge { background: linear-gradient(135deg, #1f2230, #161822); color: #6ee7b7; border: 1px solid #2b2f42; border-radius: 10px; font-size: 18px; }"
-        ".track-title { font-size: 15px; font-weight: 700; color: #f5f5f7; }"
-        ".queue-active { font-size: 15px; font-weight: 800; color: #6ee7b7; }"
-        ".track-sub { font-size: 12px; color: #8e8e9e; }"
+        "window, .mono-bg { background-color: #000000; color: #f5f5f5; }"
+        "headerbar, .mono-top { background-color: #000000; border-bottom: 1px solid #1a1a1a; }"
+        ".mono-title { font-size: 22px; font-weight: 900; letter-spacing: 0.5px; color: #ffffff; }"
+        ".tab-btn { background: #141414; color: #b0b0b0; border: 1px solid #242424; border-radius: 18px; padding: 8px 12px; font-size: 13px; font-weight: 600; }"
+        ".sub-btn { background: #111111; color: #8c8c8c; border: 1px solid #222222; border-radius: 16px; padding: 6px 8px; font-size: 11px; font-weight: 600; }"
+        ".sub-active { background: #ffffff; color: #000000; border-color: #ffffff; font-weight: 700; }"
+        ".qual-btn { background: #161616; color: #ffffff; border: 1px solid #2c2c2c; border-radius: 14px; padding: 5px 11px; font-size: 11px; font-weight: 700; }"
+        ".section-hdr { font-size: 11px; font-weight: 800; letter-spacing: 1px; color: #8c8c8c; }"
+        "entry { background: #121212; color: #ffffff; border: 1px solid #262626; border-radius: 14px; padding: 10px 14px; font-size: 15px; }"
+        "entry:focus { border-color: #ffffff; }"
+        "list, row { background-color: #000000; border-bottom: 1px solid #121212; }"
+        "row:selected { background-color: #161616; }"
+        ".art-thumb { border-radius: 8px; background-color: #141414; }"
+        ".track-title { font-size: 15px; font-weight: 600; color: #ffffff; }"
+        ".queue-active { font-size: 15px; font-weight: 800; color: #ffffff; }"
+        ".track-sub { font-size: 12px; color: #8a8a8a; }"
         ".big-title { font-size: 22px; font-weight: 800; color: #ffffff; }"
-        ".big-sub { font-size: 15px; font-weight: 600; color: #b8b8c8; }"
-        ".like-btn { background: transparent; color: #8e8e9e; border: none; font-size: 20px; padding: 6px; }"
-        ".like-active { background: transparent; color: #1ed760; border: none; font-size: 20px; padding: 6px; }"
-        ".more-btn { background: transparent; color: #b0b0c0; border: none; font-size: 20px; font-weight: bold; padding: 6px 8px; }"
-        ".pop-btn { background: transparent; color: #f5f5f7; border: none; border-radius: 8px; padding: 10px 14px; font-size: 14px; }"
-        ".pop-btn:hover { background: #242432; }"
-        ".q-btn { background: #1a1a24; color: #d0d0de; border: 1px solid #2d2d3d; border-radius: 10px; font-size: 12px; padding: 5px 9px; }"
-        ".player-bar { background: linear-gradient(to right, #171722, #1f1f2d); border: 1px solid #2d2d3e; border-radius: 16px; margin: 4px 10px 8px 10px; padding: 10px 12px; }"
-        ".np-page { background: linear-gradient(to bottom, #1b1d2b, #0b0b0f 55%); }"
-        ".ctrl-btn { background: #1d1d28; color: #ffffff; border-radius: 24px; min-width: 48px; min-height: 46px; font-size: 16px; border: 1px solid #303042; }"
-        ".ctrl-active { background: #173426; color: #6ee7b7; border-color: #2f6e50; }"
-        ".play-btn { background: #ffffff; color: #0b0b0f; border-radius: 28px; min-width: 56px; min-height: 52px; font-size: 20px; font-weight: bold; border: none; }"
-        "scale trough { background-color: #2a2a38; border-radius: 4px; min-height: 4px; }"
-        "scale highlight { background-color: #1ed760; border-radius: 4px; min-height: 4px; }"
+        ".big-sub { font-size: 15px; font-weight: 600; color: #b3b3b3; }"
+        ".like-btn { background: transparent; color: #7a7a7a; border: none; font-size: 19px; padding: 6px; }"
+        ".like-active { background: transparent; color: #ffffff; border: none; font-size: 19px; padding: 6px; }"
+        ".more-btn { background: transparent; color: #9a9a9a; border: none; font-size: 20px; font-weight: bold; padding: 6px 8px; }"
+        ".pop-btn { background: transparent; color: #f5f5f5; border: none; border-radius: 8px; padding: 10px 14px; font-size: 14px; }"
+        ".pop-btn:hover { background: #222222; }"
+        ".q-btn { background: #161616; color: #d0d0d0; border: 1px solid #282828; border-radius: 10px; font-size: 12px; padding: 5px 9px; }"
+        ".player-bar { background-color: #121212; border: 1px solid #242424; border-radius: 16px; margin: 4px 10px 6px 10px; padding: 8px 12px; }"
+        ".bottom-nav { background-color: #0a0a0a; border-top: 1px solid #1a1a1a; padding: 6px 12px 8px 12px; }"
+        ".nav-btn { background: transparent; color: #777777; border: none; border-radius: 14px; padding: 8px 6px; font-size: 13px; font-weight: 600; }"
+        ".nav-active { background: #1c1c1c; color: #ffffff; font-weight: 700; }"
+        ".np-page { background: linear-gradient(to bottom, #161616, #000000 55%); }"
+        ".ctrl-btn { background: #161616; color: #ffffff; border-radius: 24px; min-width: 48px; min-height: 46px; font-size: 16px; border: 1px solid #282828; }"
+        ".ctrl-active { background: #ffffff; color: #000000; border-color: #ffffff; }"
+        ".play-btn { background: #ffffff; color: #000000; border-radius: 28px; min-width: 56px; min-height: 52px; font-size: 20px; font-weight: bold; border: none; }"
+        "scale trough { background-color: #242424; border-radius: 4px; min-height: 4px; }"
+        "scale highlight { background-color: #ffffff; border-radius: 4px; min-height: 4px; }"
         "scale slider { background-color: #ffffff; border-radius: 8px; min-width: 14px; min-height: 14px; }"
-        "popover { background-color: #181822; border: 1px solid #2e2e3e; border-radius: 14px; }"
-        ".lyric-line { font-size: 17px; color: #78788a; }"
+        "popover { background-color: #161616; border: 1px solid #2a2a2a; border-radius: 14px; }"
+        ".lyric-line { font-size: 17px; color: #6e6e6e; }"
         ".lyric-active { font-size: 20px; font-weight: 800; color: #ffffff; }"
-        ".status-lbl { font-size: 11px; color: #8e8e9e; }",
+        ".status-lbl { font-size: 11px; color: #7a7a7a; }",
         -1, NULL);
     gtk_style_context_add_provider_for_screen(gdk_screen_get_default(),
         GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
@@ -3285,6 +3361,8 @@ int main(int argc, char **argv) {
     load_quality_pref(&g_app);
     mono_linux_set_challenge_cb(on_core_challenge);
     g_app.core = mono_linux_init(g_app.data_dir);
+    g_mutex_init(&g_app.art_mutex);
+    g_app.art_cache = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
     g_app.queue = g_ptr_array_new_with_free_func((GDestroyNotify)track_free);
     g_app.queue_idx = -1;
     g_app.active_lyric_idx = -1;
@@ -3341,25 +3419,6 @@ int main(int argc, char **argv) {
     g_signal_connect(gear_btn, "clicked", G_CALLBACK(on_open_extras), NULL);
     gtk_box_pack_end(GTK_BOX(hdr), gear_btn, FALSE, FALSE, 2);
     gtk_box_pack_start(GTK_BOX(top), hdr, FALSE, FALSE, 0);
-
-    GtkWidget *tabs = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
-    GtkWidget *b_search = gtk_button_new_with_label("Search");
-    GtkWidget *b_home = gtk_button_new_with_label("Discover");
-    GtkWidget *b_lib = gtk_button_new_with_label("Library");
-    GtkWidget *b_pls = gtk_button_new_with_label("Playlists");
-    g_app.tab_btns[0] = b_search;
-    g_app.tab_btns[1] = b_home;
-    g_app.tab_btns[2] = b_lib;
-    g_app.tab_btns[3] = b_pls;
-    gtk_style_context_add_class(gtk_widget_get_style_context(b_search), "tab-btn");
-    gtk_style_context_add_class(gtk_widget_get_style_context(b_home), "tab-btn");
-    gtk_style_context_add_class(gtk_widget_get_style_context(b_lib), "tab-btn");
-    gtk_style_context_add_class(gtk_widget_get_style_context(b_pls), "tab-btn");
-    gtk_box_pack_start(GTK_BOX(tabs), b_search, TRUE, TRUE, 0);
-    gtk_box_pack_start(GTK_BOX(tabs), b_home, TRUE, TRUE, 0);
-    gtk_box_pack_start(GTK_BOX(tabs), b_lib, TRUE, TRUE, 0);
-    gtk_box_pack_start(GTK_BOX(tabs), b_pls, TRUE, TRUE, 0);
-    gtk_box_pack_start(GTK_BOX(top), tabs, FALSE, FALSE, 0);
 
     g_app.search_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     g_app.search_entry = gtk_entry_new();
@@ -3428,6 +3487,23 @@ int main(int argc, char **argv) {
     g_app.progress_scale = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 0.0, 1.0, 0.01);
     gtk_scale_set_draw_value(GTK_SCALE(g_app.progress_scale), FALSE);
     gtk_box_pack_start(GTK_BOX(pbar), g_app.progress_scale, FALSE, FALSE, 0);
+    /* Bottom Navigation Bar (Android Monochrome 3-tab layout) */
+    GtkWidget *bnav = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    gtk_style_context_add_class(gtk_widget_get_style_context(bnav), "bottom-nav");
+    GtkWidget *b_home = gtk_button_new_with_label("🏠  Home");
+    GtkWidget *b_search = gtk_button_new_with_label("🔍  Search");
+    GtkWidget *b_lib = gtk_button_new_with_label("📚  Library");
+    g_app.tab_btns[0] = b_home;
+    g_app.tab_btns[1] = b_search;
+    g_app.tab_btns[2] = b_lib;
+    gtk_style_context_add_class(gtk_widget_get_style_context(b_home), "nav-btn");
+    gtk_style_context_add_class(gtk_widget_get_style_context(b_search), "nav-btn");
+    gtk_style_context_add_class(gtk_widget_get_style_context(b_lib), "nav-btn");
+    gtk_box_pack_start(GTK_BOX(bnav), b_home, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(bnav), b_search, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(bnav), b_lib, TRUE, TRUE, 0);
+
+    gtk_box_pack_end(GTK_BOX(browse_root), bnav, FALSE, FALSE, 0);
     gtk_box_pack_end(GTK_BOX(browse_root), pbar, FALSE, FALSE, 0);
     gtk_stack_add_named(GTK_STACK(g_app.main_stack), browse_root, "browse");
 
@@ -3695,10 +3771,9 @@ int main(int argc, char **argv) {
     /* Signals */
     g_signal_connect(g_app.search_entry, "activate", G_CALLBACK(on_search_trigger), NULL);
     g_signal_connect(go_btn, "clicked", G_CALLBACK(on_search_trigger), NULL);
-    g_signal_connect(b_search, "clicked", G_CALLBACK(on_tab_search), NULL);
     g_signal_connect(b_home, "clicked", G_CALLBACK(on_tab_home), NULL);
+    g_signal_connect(b_search, "clicked", G_CALLBACK(on_tab_search), NULL);
     g_signal_connect(b_lib, "clicked", G_CALLBACK(on_tab_library), NULL);
-    g_signal_connect(b_pls, "clicked", G_CALLBACK(on_tab_playlists), NULL);
     g_signal_connect(expand_btn, "clicked", G_CALLBACK(on_open_np), NULL);
     g_signal_connect(g_app.play_btn, "clicked", G_CALLBACK(on_play_pause), NULL);
     g_signal_connect(prev_btn, "clicked", G_CALLBACK(on_prev), NULL);
@@ -3722,7 +3797,7 @@ int main(int argc, char **argv) {
 
     g_timeout_add(300, on_tick, NULL);
     gtk_widget_show_all(g_app.window);
-    g_thread_new("mono-home", home_worker, NULL);
+    on_tab_home(NULL, NULL);
 
     gtk_main();
 
