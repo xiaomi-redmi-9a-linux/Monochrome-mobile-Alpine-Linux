@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <gtk/gtk.h>
+#include <webkit2/webkit2.h>
 #include <gst/gst.h>
 #include <gdk-pixbuf/gdk-pixbuf.h>
 #include <stdio.h>
@@ -19,6 +20,9 @@ extern int mono_linux_toggle_like(MonoLinuxHandle *handle, const char *track_jso
 extern char* mono_linux_resolve_stream(MonoLinuxHandle *handle, const char *track_id, const char *quality);
 extern uint8_t* mono_linux_fetch_url(const char *url, size_t *out_len);
 extern void mono_linux_free_bytes(uint8_t *ptr, size_t len);
+extern void mono_linux_set_challenge_cb(void (*cb)(int));
+extern void mono_linux_submit_token(MonoLinuxHandle *handle, const char *token);
+extern void mono_linux_challenge_error(MonoLinuxHandle *handle);
 
 /* --- Minimal JSON helpers for mono_core responses --- */
 static const char* skip_ws(const char *p) {
@@ -174,6 +178,7 @@ typedef struct {
     GPtrArray *tracks;
     int current_idx;
     guint play_seq;
+    GtkWidget *challenge_win;
 } AppState;
 
 static AppState g_app;
@@ -513,13 +518,122 @@ static void apply_css(void) {
     g_object_unref(css);
 }
 
+static const char *CHALLENGE_HOOK =
+"(function () {"
+"  var notify = function (fn, arg) { try { window.webkit.messageHandlers.MonoNative.postMessage(fn + ':' + (arg == null ? '' : String(arg))); } catch (e) {} };"
+"  var wrap = function (ts) {"
+"    if (!ts || ts.__mono || typeof ts.render !== 'function') return ts;"
+"    var render = ts.render;"
+"    ts.render = function (el, opts) {"
+"      var o = Object.assign({}, opts || {});"
+"      var cb = o.callback, bi = o['before-interactive-callback'], ai = o['after-interactive-callback'], ec = o['error-callback'];"
+"      o.callback = function (t) { notify('token', t); if (cb) return cb(t); };"
+"      o['before-interactive-callback'] = function () { notify('state', 'interactive'); if (bi) return bi(); };"
+"      o['after-interactive-callback'] = function () { notify('state', 'idle'); if (ai) return ai(); };"
+"      o['error-callback'] = function (c) { notify('error', c); if (ec) return ec(c); };"
+"      return render.call(this, el, o);"
+"    };"
+"    ts.__mono = true;"
+"    return ts;"
+"  };"
+"  var onload;"
+"  try {"
+"    Object.defineProperty(window, 'onTurnstile', {"
+"      configurable: true,"
+"      get: function () { return onload; },"
+"      set: function (fn) { onload = function () { wrap(window.turnstile); return fn.apply(this, arguments); }; }"
+"    });"
+"  } catch (e) {}"
+"})();";
+
+static void close_challenge_win(void) {
+    if (g_app.challenge_win) {
+        gtk_widget_destroy(g_app.challenge_win);
+        g_app.challenge_win = NULL;
+    }
+}
+
+static void on_challenge_msg(WebKitUserContentManager *ucm, WebKitJavascriptResult *res, gpointer d) {
+    JSCValue *val = webkit_javascript_result_get_js_value(res);
+    if (!val || !jsc_value_is_string(val)) return;
+    char *msg = jsc_value_to_string(val);
+    if (!msg) return;
+    if (strncmp(msg, "token:", 6) == 0) {
+        mono_linux_submit_token(g_app.core, msg + 6);
+        close_challenge_win();
+        gtk_label_set_text(GTK_LABEL(g_app.status_lbl), "Verified — tap track to play");
+    } else if (strncmp(msg, "error:", 6) == 0) {
+        mono_linux_challenge_error(g_app.core);
+        close_challenge_win();
+        gtk_label_set_text(GTK_LABEL(g_app.status_lbl), "Verification failed");
+    }
+    g_free(msg);
+}
+
+static void on_challenge_destroy(GtkWidget *w, gpointer d) {
+    if (g_app.challenge_win == w) {
+        g_app.challenge_win = NULL;
+        mono_linux_challenge_error(g_app.core);
+    }
+}
+
+static void show_challenge_window(void) {
+    if (g_app.challenge_win) {
+        gtk_window_present(GTK_WINDOW(g_app.challenge_win));
+        return;
+    }
+    GtkWidget *win = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    gtk_window_set_title(GTK_WINDOW(win), "Playback Verification");
+    gtk_window_set_default_size(GTK_WINDOW(win), 660, 560);
+    gtk_window_set_transient_for(GTK_WINDOW(win), GTK_WINDOW(g_app.window));
+    gtk_window_set_modal(GTK_WINDOW(win), TRUE);
+
+    WebKitUserContentManager *ucm = webkit_user_content_manager_new();
+    WebKitUserScript *script = webkit_user_script_new(
+        CHALLENGE_HOOK,
+        WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+        WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START,
+        NULL, NULL);
+    webkit_user_content_manager_add_script(ucm, script);
+    webkit_user_script_unref(script);
+    webkit_user_content_manager_register_script_message_handler(ucm, "MonoNative");
+    g_signal_connect(ucm, "script-message-received::MonoNative", G_CALLBACK(on_challenge_msg), NULL);
+
+    GtkWidget *wv = webkit_web_view_new_with_user_content_manager(ucm);
+    WebKitSettings *ws = webkit_web_view_get_settings(WEBKIT_WEB_VIEW(wv));
+    webkit_settings_set_enable_javascript(ws, TRUE);
+    webkit_web_view_load_uri(WEBKIT_WEB_VIEW(wv), "https://monochrome.st/challenge");
+
+    gtk_container_add(GTK_CONTAINER(win), wv);
+    g_signal_connect(win, "destroy", G_CALLBACK(on_challenge_destroy), NULL);
+    g_app.challenge_win = win;
+    gtk_widget_show_all(win);
+}
+
+static gboolean on_challenge_idle(gpointer data) {
+    int state = GPOINTER_TO_INT(data);
+    if (state == 1 || state == 2) {
+        show_challenge_window();
+    } else if (state == 0 || state == 3) {
+        close_challenge_win();
+    }
+    return FALSE;
+}
+
+static void on_core_challenge(int state) {
+    g_idle_add(on_challenge_idle, GINT_TO_POINTER(state));
+}
+
 int main(int argc, char **argv) {
+    setenv("WEBKIT_DISABLE_COMPOSITING_MODE", "1", 1);
+    setenv("WEBKIT_DISABLE_DMABUF_RENDERER", "1", 1);
     gtk_init(&argc, &argv);
     gst_init(&argc, &argv);
     apply_css();
 
     const char *home = g_get_home_dir();
     char *data_dir = g_build_filename(home, ".local", "share", "monochrome", NULL);
+    mono_linux_set_challenge_cb(on_core_challenge);
     g_app.core = mono_linux_init(data_dir);
     g_free(data_dir);
 

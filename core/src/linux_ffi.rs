@@ -37,9 +37,24 @@ impl SecureStorage for FileSecureStorage {
     }
 }
 
-struct NullChallenge;
-impl ChallengeHandler for NullChallenge {
-    fn on_challenge(&self, _state: ChallengeState) {}
+type ChallengeCb = extern "C" fn(c_int);
+static CHALLENGE_CB: Mutex<Option<ChallengeCb>> = Mutex::new(None);
+
+struct LinuxChallenge;
+impl ChallengeHandler for LinuxChallenge {
+    fn on_challenge(&self, state: ChallengeState) {
+        let code = match state {
+            ChallengeState::Idle => 0,
+            ChallengeState::Running => 1,
+            ChallengeState::Interactive => 2,
+            ChallengeState::Failed => 3,
+        };
+        if let Ok(guard) = CHALLENGE_CB.lock() {
+            if let Some(cb) = *guard {
+                cb(code);
+            }
+        }
+    }
 }
 
 struct LinuxListener;
@@ -91,7 +106,7 @@ pub extern "C" fn mono_linux_init(data_dir: *const c_char) -> *mut MonoLinuxHand
     };
     let _ = std::fs::create_dir_all(&dir);
     let storage = Arc::new(FileSecureStorage::new(PathBuf::from(&dir).join("secure.json")));
-    let challenge = Arc::new(NullChallenge);
+    let challenge = Arc::new(LinuxChallenge);
     let listener = Arc::new(LinuxListener);
     let core = MonoCore::new(
         CoreConfig {
@@ -222,4 +237,26 @@ pub extern "C" fn mono_linux_free_bytes(ptr: *mut u8, len: usize) {
     if !ptr.is_null() && len > 0 {
         unsafe { drop(Vec::from_raw_parts(ptr, len, len)); }
     }
+}
+
+#[no_mangle]
+pub extern "C" fn mono_linux_set_challenge_cb(cb: Option<ChallengeCb>) {
+    if let Ok(mut guard) = CHALLENGE_CB.lock() {
+        *guard = cb;
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mono_linux_submit_token(handle: *mut MonoLinuxHandle, token: *const c_char) {
+    if handle.is_null() || token.is_null() { return; }
+    let h = unsafe { &*handle };
+    let t = unsafe { CStr::from_ptr(token) }.to_string_lossy().into_owned();
+    h.core.session().on_token(t);
+}
+
+#[no_mangle]
+pub extern "C" fn mono_linux_challenge_error(handle: *mut MonoLinuxHandle) {
+    if handle.is_null() { return; }
+    let h = unsafe { &*handle };
+    h.core.session().on_challenge_error();
 }
