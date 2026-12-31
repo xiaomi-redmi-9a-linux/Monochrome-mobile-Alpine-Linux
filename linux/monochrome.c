@@ -602,6 +602,7 @@ static void show_challenge_window(void) {
     GtkWidget *wv = webkit_web_view_new_with_user_content_manager(ucm);
     WebKitSettings *ws = webkit_web_view_get_settings(WEBKIT_WEB_VIEW(wv));
     webkit_settings_set_enable_javascript(ws, TRUE);
+    webkit_settings_set_enable_webgl(ws, FALSE);
     webkit_web_view_load_uri(WEBKIT_WEB_VIEW(wv), "https://monochrome.st/challenge");
 
     gtk_container_add(GTK_CONTAINER(win), wv);
