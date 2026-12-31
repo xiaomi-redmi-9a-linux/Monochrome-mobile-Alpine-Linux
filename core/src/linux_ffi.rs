@@ -75,6 +75,8 @@ impl CoreListener for LinuxListener {
 
 pub struct MonoLinuxHandle {
     core: Arc<MonoCore>,
+    scrobbler: Arc<crate::scrobble::Scrobbler>,
+    dsp: Arc<crate::dsp::Dsp>,
 }
 
 fn to_c_str(s: String) -> *mut c_char {
@@ -138,10 +140,13 @@ pub extern "C" fn mono_linux_init(data_dir: *const c_char) -> *mut MonoLinuxHand
     let storage = Arc::new(FileSecureStorage::new(PathBuf::from(&dir).join("secure.json")));
     let challenge = Arc::new(LinuxChallenge);
     let listener = Arc::new(LinuxListener);
+    let ua = "Monochrome-Linux/0.1 (Alpine; aarch64)".to_string();
+    let scrobbler = crate::scrobble::Scrobbler::new(dir.clone(), ua.clone(), storage.clone());
+    let dsp = crate::dsp::dsp_engine(dir.clone());
     let core = MonoCore::new(
         CoreConfig {
             data_dir: dir,
-            user_agent: "Monochrome-Linux/0.1 (Alpine; aarch64)".into(),
+            user_agent: ua,
             lyrics_user_agent: None,
         },
         storage,
@@ -150,7 +155,7 @@ pub extern "C" fn mono_linux_init(data_dir: *const c_char) -> *mut MonoLinuxHand
     );
     core.home.clone().ensure();
     core.home.clone().ensure_explore(0, false);
-    Box::into_raw(Box::new(MonoLinuxHandle { core }))
+    Box::into_raw(Box::new(MonoLinuxHandle { core, scrobbler, dsp }))
 }
 
 #[no_mangle]
@@ -740,4 +745,245 @@ pub extern "C" fn mono_linux_unreleased_project(
         }).to_string()),
         Err(e) => to_c_str(serde_json::json!({ "error": e.to_string() }).to_string()),
     }
+}
+
+#[no_mangle]
+pub extern "C" fn mono_linux_account_status(handle: *mut MonoLinuxHandle) -> *mut c_char {
+    if handle.is_null() { return to_c_str("{}".into()); }
+    let h = unsafe { &*handle };
+    let ast = h.core.account().state();
+    let sst = h.core.sync().status();
+    let email = ast.user.as_ref().and_then(|u| u.email.clone()).unwrap_or_default();
+    let username = ast.profile.as_ref().and_then(|p| p.username.clone()).unwrap_or_default();
+    to_c_str(serde_json::json!({
+        "signed_in": ast.signed_in,
+        "email": email,
+        "username": username,
+        "syncing": sst.syncing,
+        "last_synced": sst.last_synced,
+        "sync_error": sst.error.unwrap_or_default(),
+    }).to_string())
+}
+
+#[no_mangle]
+pub extern "C" fn mono_linux_account_sign_in(
+    handle: *mut MonoLinuxHandle,
+    email: *const c_char,
+    password: *const c_char,
+) -> *mut c_char {
+    if handle.is_null() || email.is_null() || password.is_null() {
+        return to_c_str(r#"{"ok":false,"error":"Missing credentials"}"#.into());
+    }
+    let h = unsafe { &*handle };
+    let em = unsafe { CStr::from_ptr(email) }.to_string_lossy().into_owned();
+    let pw = unsafe { CStr::from_ptr(password) }.to_string_lossy().into_owned();
+    let acc = h.core.account();
+    let res = crate::rt::rt().block_on(async move { acc.sign_in(em, pw).await });
+    match res {
+        Ok(()) => {
+            h.core.sync().sync_now();
+            to_c_str(r#"{"ok":true}"#.into())
+        }
+        Err(e) => to_c_str(serde_json::json!({ "ok": false, "error": e.to_string() }).to_string()),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mono_linux_account_sign_up(
+    handle: *mut MonoLinuxHandle,
+    email: *const c_char,
+    password: *const c_char,
+) -> *mut c_char {
+    if handle.is_null() || email.is_null() || password.is_null() {
+        return to_c_str(r#"{"ok":false,"error":"Missing credentials"}"#.into());
+    }
+    let h = unsafe { &*handle };
+    let em = unsafe { CStr::from_ptr(email) }.to_string_lossy().into_owned();
+    let pw = unsafe { CStr::from_ptr(password) }.to_string_lossy().into_owned();
+    let acc = h.core.account();
+    let res = crate::rt::rt().block_on(async move { acc.sign_up(em, pw).await });
+    match res {
+        Ok(needs_confirm) => to_c_str(serde_json::json!({ "ok": true, "confirm": needs_confirm }).to_string()),
+        Err(e) => to_c_str(serde_json::json!({ "ok": false, "error": e.to_string() }).to_string()),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mono_linux_account_sign_out(handle: *mut MonoLinuxHandle) {
+    if handle.is_null() { return; }
+    let h = unsafe { &*handle };
+    let acc = h.core.account();
+    crate::rt::rt().block_on(async move { acc.sign_out().await });
+}
+
+#[no_mangle]
+pub extern "C" fn mono_linux_sync_now(handle: *mut MonoLinuxHandle) {
+    if handle.is_null() { return; }
+    let h = unsafe { &*handle };
+    h.core.sync().sync_now();
+}
+
+#[no_mangle]
+pub extern "C" fn mono_linux_scrobble_state(handle: *mut MonoLinuxHandle) -> *mut c_char {
+    if handle.is_null() { return to_c_str("{}".into()); }
+    let h = unsafe { &*handle };
+    let st = h.scrobbler.state();
+    let accounts: Vec<serde_json::Value> = st.accounts.into_iter().map(|a| {
+        let svc = match a.service {
+            crate::scrobble::ScrobbleService::LastFm => "lastfm",
+            crate::scrobble::ScrobbleService::LibreFm => "librefm",
+            crate::scrobble::ScrobbleService::Sonosphere => "sonosphere",
+            crate::scrobble::ScrobbleService::ListenBrainz => "listenbrainz",
+            crate::scrobble::ScrobbleService::Maloja => "maloja",
+        };
+        serde_json::json!({
+            "service": svc,
+            "connected": a.connected,
+            "username": a.username.unwrap_or_default(),
+            "enabled": a.enabled,
+        })
+    }).collect();
+    to_c_str(serde_json::json!({
+        "queued": st.queued,
+        "listenbrainz_url": st.listenbrainz_url,
+        "accounts": accounts,
+    }).to_string())
+}
+
+#[no_mangle]
+pub extern "C" fn mono_linux_scrobble_login_lastfm(
+    handle: *mut MonoLinuxHandle,
+    username: *const c_char,
+    password: *const c_char,
+) -> *mut c_char {
+    if handle.is_null() || username.is_null() || password.is_null() {
+        return to_c_str(r#"{"ok":false,"error":"Missing credentials"}"#.into());
+    }
+    let h = unsafe { &*handle };
+    let u = unsafe { CStr::from_ptr(username) }.to_string_lossy().into_owned();
+    let p = unsafe { CStr::from_ptr(password) }.to_string_lossy().into_owned();
+    let sc = h.scrobbler.clone();
+    let res = crate::rt::rt().block_on(async move { sc.login_lastfm(u, p).await });
+    match res {
+        Ok(name) => to_c_str(serde_json::json!({ "ok": true, "username": name }).to_string()),
+        Err(e) => to_c_str(serde_json::json!({ "ok": false, "error": e.to_string() }).to_string()),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mono_linux_scrobble_set_listenbrainz(
+    handle: *mut MonoLinuxHandle,
+    token: *const c_char,
+    url: *const c_char,
+) -> *mut c_char {
+    if handle.is_null() || token.is_null() {
+        return to_c_str(r#"{"ok":false,"error":"Missing token"}"#.into());
+    }
+    let h = unsafe { &*handle };
+    let tok = unsafe { CStr::from_ptr(token) }.to_string_lossy().into_owned();
+    let u = if url.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(url) }.to_string_lossy().into_owned()
+    };
+    let sc = h.scrobbler.clone();
+    let res = crate::rt::rt().block_on(async move { sc.set_listenbrainz(tok, u).await });
+    match res {
+        Ok(name) => to_c_str(serde_json::json!({ "ok": true, "username": name.unwrap_or_default() }).to_string()),
+        Err(e) => to_c_str(serde_json::json!({ "ok": false, "error": e.to_string() }).to_string()),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mono_linux_scrobble_disconnect(handle: *mut MonoLinuxHandle, service: *const c_char) {
+    if handle.is_null() || service.is_null() { return; }
+    let h = unsafe { &*handle };
+    let s = unsafe { CStr::from_ptr(service) }.to_string_lossy();
+    let svc = match s.as_ref() {
+        "lastfm" => crate::scrobble::ScrobbleService::LastFm,
+        "listenbrainz" => crate::scrobble::ScrobbleService::ListenBrainz,
+        _ => return,
+    };
+    h.scrobbler.clone().disconnect(svc);
+}
+
+#[no_mangle]
+pub extern "C" fn mono_linux_scrobble_playback(
+    handle: *mut MonoLinuxHandle,
+    track_json: *const c_char,
+    playing: c_int,
+) {
+    if handle.is_null() { return; }
+    let h = unsafe { &*handle };
+    let track = if track_json.is_null() {
+        None
+    } else {
+        let s = unsafe { CStr::from_ptr(track_json) }.to_string_lossy();
+        serde_json::from_str::<Track>(&s).ok()
+    };
+    h.scrobbler.clone().playback(track, "linux-main".into(), playing != 0);
+}
+
+fn dsp_state_json(dsp: &crate::dsp::Dsp) -> String {
+    let st = dsp.settings();
+    let presets: Vec<serde_json::Value> = dsp.presets().into_iter().map(|p| {
+        serde_json::json!({ "id": p.id, "name": p.name })
+    }).collect();
+    let bands: Vec<serde_json::Value> = st.bands.into_iter().map(|b| {
+        serde_json::json!({ "freq": b.freq, "gain": b.gain })
+    }).collect();
+    serde_json::json!({
+        "eq_enabled": st.eq_enabled,
+        "preset": st.preset.unwrap_or_default(),
+        "bands": bands,
+        "presets": presets,
+    }).to_string()
+}
+
+#[no_mangle]
+pub extern "C" fn mono_linux_dsp_state(handle: *mut MonoLinuxHandle) -> *mut c_char {
+    if handle.is_null() { return to_c_str("{}".into()); }
+    let h = unsafe { &*handle };
+    to_c_str(dsp_state_json(&h.dsp))
+}
+
+#[no_mangle]
+pub extern "C" fn mono_linux_dsp_apply_preset(handle: *mut MonoLinuxHandle, preset_id: *const c_char) -> *mut c_char {
+    if handle.is_null() || preset_id.is_null() { return to_c_str("{}".into()); }
+    let h = unsafe { &*handle };
+    let id = unsafe { CStr::from_ptr(preset_id) }.to_string_lossy().into_owned();
+    h.dsp.apply_preset(id);
+    to_c_str(dsp_state_json(&h.dsp))
+}
+
+#[no_mangle]
+pub extern "C" fn mono_linux_dsp_toggle(handle: *mut MonoLinuxHandle, enabled: c_int) -> *mut c_char {
+    if handle.is_null() { return to_c_str("{}".into()); }
+    let h = unsafe { &*handle };
+    let mut st = h.dsp.settings();
+    st.eq_enabled = enabled != 0;
+    h.dsp.update(st);
+    to_c_str(dsp_state_json(&h.dsp))
+}
+
+#[no_mangle]
+pub extern "C" fn mono_linux_dsp_set_band(handle: *mut MonoLinuxHandle, idx: c_int, gain: f64) -> *mut c_char {
+    if handle.is_null() { return to_c_str("{}".into()); }
+    let h = unsafe { &*handle };
+    let mut st = h.dsp.settings();
+    if idx >= 0 && (idx as usize) < st.bands.len() {
+        st.bands[idx as usize].gain = gain;
+        st.eq_enabled = true;
+        st.preset = None;
+        h.dsp.update(st);
+    }
+    to_c_str(dsp_state_json(&h.dsp))
+}
+
+#[no_mangle]
+pub extern "C" fn mono_linux_dsp_reset(handle: *mut MonoLinuxHandle) -> *mut c_char {
+    if handle.is_null() { return to_c_str("{}".into()); }
+    let h = unsafe { &*handle };
+    h.dsp.reset();
+    to_c_str(dsp_state_json(&h.dsp))
 }

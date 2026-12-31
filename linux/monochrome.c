@@ -39,6 +39,21 @@ extern char* mono_linux_podcast_show(MonoLinuxHandle *handle, const char *show_i
 extern char* mono_linux_unreleased_artists(MonoLinuxHandle *handle);
 extern char* mono_linux_unreleased_artist(MonoLinuxHandle *handle, const char *sheet_id);
 extern char* mono_linux_unreleased_project(MonoLinuxHandle *handle, const char *sheet_id, const char *era);
+extern char* mono_linux_account_status(MonoLinuxHandle *handle);
+extern char* mono_linux_account_sign_in(MonoLinuxHandle *handle, const char *email, const char *password);
+extern char* mono_linux_account_sign_up(MonoLinuxHandle *handle, const char *email, const char *password);
+extern void mono_linux_account_sign_out(MonoLinuxHandle *handle);
+extern void mono_linux_sync_now(MonoLinuxHandle *handle);
+extern char* mono_linux_scrobble_state(MonoLinuxHandle *handle);
+extern char* mono_linux_scrobble_login_lastfm(MonoLinuxHandle *handle, const char *username, const char *password);
+extern char* mono_linux_scrobble_set_listenbrainz(MonoLinuxHandle *handle, const char *token, const char *url);
+extern void mono_linux_scrobble_disconnect(MonoLinuxHandle *handle, const char *service);
+extern void mono_linux_scrobble_playback(MonoLinuxHandle *handle, const char *track_json, int playing);
+extern char* mono_linux_dsp_state(MonoLinuxHandle *handle);
+extern char* mono_linux_dsp_apply_preset(MonoLinuxHandle *handle, const char *preset_id);
+extern char* mono_linux_dsp_toggle(MonoLinuxHandle *handle, int enabled);
+extern char* mono_linux_dsp_set_band(MonoLinuxHandle *handle, int idx, double gain);
+extern char* mono_linux_dsp_reset(MonoLinuxHandle *handle);
 extern char* mono_linux_resolve_stream(MonoLinuxHandle *handle, const char *track_id, const char *quality);
 extern char* mono_linux_fetch_lyrics(MonoLinuxHandle *handle, const char *track_json);
 extern uint8_t* mono_linux_fetch_url(const char *url, size_t *out_len);
@@ -453,8 +468,16 @@ typedef struct {
     GPtrArray *browse_artists;
     GPtrArray *playlists;
 
-    /* State */
+    /* Playback & EQ state */
     GstElement *playbin;
+    GstElement *eq_elem;
+    gboolean eq_updating;
+    GtkWidget *extras_stack;
+    GtkWidget *acc_box;
+    GtkWidget *scr_box;
+    GtkWidget *eq_box;
+    GtkWidget *eq_switch;
+    GtkWidget *eq_sliders[10];
     gboolean is_playing;
     int current_tab;     /* 0=Search, 1=Discover, 2=Library, 3=Playlists */
     int search_filter;   /* 0=Tracks, 1=Albums, 2=Artists */
@@ -523,6 +546,7 @@ static void open_unreleased_project_detail(const char *sheet_id, const char *era
 static void load_playlists_tab(AppState *app);
 static void load_discover_view(AppState *app);
 static void render_library_view(AppState *app);
+static void on_open_extras(GtkButton *b, gpointer d);
 
 static void set_queue_and_play(GPtrArray *pool, int idx) {
     if (!pool || idx < 0 || idx >= (int)pool->len) return;
@@ -2068,6 +2092,11 @@ static gboolean on_stream_ready(gpointer data) {
             g_object_set(g_app.playbin, "uri", sr->url, NULL);
             gst_element_set_state(g_app.playbin, GST_STATE_PLAYING);
             g_app.is_playing = TRUE;
+            if (g_app.queue && g_app.queue_idx >= 0 && g_app.queue_idx < (int)g_app.queue->len) {
+                TrackItem *ct = (TrackItem*)g_ptr_array_index(g_app.queue, g_app.queue_idx);
+                if (ct && ct->raw_json && ct->raw_json[0] == '{')
+                    mono_linux_scrobble_playback(g_app.core, ct->raw_json, 1);
+            }
             gtk_button_set_label(GTK_BUTTON(g_app.play_btn), "⏸");
             gtk_button_set_label(GTK_BUTTON(g_app.np_play_btn), "⏸");
             char *st = g_strdup_printf("Playing (%s • %s)",
@@ -2207,16 +2236,20 @@ static void on_np_subtab(GtkButton *b, gpointer name) {
 }
 
 static void on_play_pause(GtkButton *b, gpointer d) {
+    TrackItem *ct = (g_app.queue && g_app.queue_idx >= 0 && g_app.queue_idx < (int)g_app.queue->len)
+        ? (TrackItem*)g_ptr_array_index(g_app.queue, g_app.queue_idx) : NULL;
     if (g_app.is_playing) {
         gst_element_set_state(g_app.playbin, GST_STATE_PAUSED);
         g_app.is_playing = FALSE;
         gtk_button_set_label(GTK_BUTTON(g_app.play_btn), "▶");
         gtk_button_set_label(GTK_BUTTON(g_app.np_play_btn), "▶");
+        if (ct && ct->raw_json) mono_linux_scrobble_playback(g_app.core, ct->raw_json, 0);
     } else if (g_app.queue_idx >= 0) {
         gst_element_set_state(g_app.playbin, GST_STATE_PLAYING);
         g_app.is_playing = TRUE;
         gtk_button_set_label(GTK_BUTTON(g_app.play_btn), "⏸");
         gtk_button_set_label(GTK_BUTTON(g_app.np_play_btn), "⏸");
+        if (ct && ct->raw_json) mono_linux_scrobble_playback(g_app.core, ct->raw_json, 1);
     }
 }
 
@@ -2489,6 +2522,438 @@ static void on_core_challenge(int state) {
     g_idle_add(on_challenge_idle, GINT_TO_POINTER(state));
 }
 
+/* ==================== ACCOUNT, SCROBBLE & DSP EXTRAS ==================== */
+static void apply_dsp_to_gst(const char *json) {
+    if (!json || !g_app.eq_elem) return;
+    const char *end = json + strlen(json);
+    char *en_s = json_obj_get_str(json, end, "eq_enabled");
+    gboolean enabled = (strcmp(en_s, "true") == 0);
+    g_free(en_s);
+
+    const char *be = NULL;
+    const char *bs = json_obj_find_val(json, end, "bands", &be);
+    if (bs && *bs == '[') {
+        const char *p = bs + 1;
+        int idx = 0;
+        while (p < be && *p && idx < 10) {
+            p = skip_ws(p);
+            if (*p == ']') break;
+            if (*p == ',') { p++; continue; }
+            const char *ve = skip_json_val(p);
+            if (*p == '{') {
+                char *gs = json_obj_get_str(p, ve, "gain");
+                double g = g_ascii_strtod(gs, NULL);
+                g_free(gs);
+                char prop[16];
+                snprintf(prop, sizeof(prop), "band%d", idx);
+                g_object_set(g_app.eq_elem, prop, enabled ? g : 0.0, NULL);
+                if (g_app.eq_sliders[idx]) {
+                    g_app.eq_updating = TRUE;
+                    gtk_range_set_value(GTK_RANGE(g_app.eq_sliders[idx]), g);
+                    g_app.eq_updating = FALSE;
+                }
+                idx++;
+            }
+            p = ve;
+        }
+    }
+    if (g_app.eq_switch) {
+        g_app.eq_updating = TRUE;
+        gtk_switch_set_active(GTK_SWITCH(g_app.eq_switch), enabled);
+        g_app.eq_updating = FALSE;
+    }
+}
+
+static void refresh_account_ui(void);
+static void refresh_scrobble_ui(void);
+
+static void on_acc_signin_clicked(GtkButton *b, gpointer d) {
+    GtkWidget *em = (GtkWidget*)g_object_get_data(G_OBJECT(b), "email-entry");
+    GtkWidget *pw = (GtkWidget*)g_object_get_data(G_OBJECT(b), "pass-entry");
+    const char *e = gtk_entry_get_text(GTK_ENTRY(em));
+    const char *p = gtk_entry_get_text(GTK_ENTRY(pw));
+    char *res = mono_linux_account_sign_in(g_app.core, e, p);
+    const char *end = res + strlen(res);
+    char *ok = json_obj_get_str(res, end, "ok");
+    char *err = json_obj_get_str(res, end, "error");
+    gtk_label_set_text(GTK_LABEL(g_app.status_lbl),
+        (strcmp(ok, "true") == 0) ? "Signed in & syncing" : (err[0] ? err : "Sign in failed"));
+    g_free(ok);
+    g_free(err);
+    mono_linux_free_str(res);
+    refresh_account_ui();
+}
+
+static void on_acc_signup_clicked(GtkButton *b, gpointer d) {
+    GtkWidget *em = (GtkWidget*)g_object_get_data(G_OBJECT(b), "email-entry");
+    GtkWidget *pw = (GtkWidget*)g_object_get_data(G_OBJECT(b), "pass-entry");
+    const char *e = gtk_entry_get_text(GTK_ENTRY(em));
+    const char *p = gtk_entry_get_text(GTK_ENTRY(pw));
+    char *res = mono_linux_account_sign_up(g_app.core, e, p);
+    const char *end = res + strlen(res);
+    char *ok = json_obj_get_str(res, end, "ok");
+    char *err = json_obj_get_str(res, end, "error");
+    gtk_label_set_text(GTK_LABEL(g_app.status_lbl),
+        (strcmp(ok, "true") == 0) ? "Account created (check email if needed)" : (err[0] ? err : "Sign up failed"));
+    g_free(ok);
+    g_free(err);
+    mono_linux_free_str(res);
+    refresh_account_ui();
+}
+
+static void on_acc_sync_clicked(GtkButton *b, gpointer d) {
+    mono_linux_sync_now(g_app.core);
+    gtk_label_set_text(GTK_LABEL(g_app.status_lbl), "Cloud sync triggered");
+    refresh_account_ui();
+}
+
+static void on_acc_signout_clicked(GtkButton *b, gpointer d) {
+    mono_linux_account_sign_out(g_app.core);
+    gtk_label_set_text(GTK_LABEL(g_app.status_lbl), "Signed out");
+    refresh_account_ui();
+}
+
+static void refresh_account_ui(void) {
+    if (!g_app.acc_box) return;
+    clear_container(g_app.acc_box);
+    char *json = mono_linux_account_status(g_app.core);
+    const char *end = json + strlen(json);
+    char *si = json_obj_get_str(json, end, "signed_in");
+    char *email = json_obj_get_str(json, end, "email");
+    char *user = json_obj_get_str(json, end, "username");
+    char *syncing = json_obj_get_str(json, end, "syncing");
+    char *serr = json_obj_get_str(json, end, "sync_error");
+    gboolean signed_in = (strcmp(si, "true") == 0);
+
+    if (signed_in) {
+        char *txt = g_strdup_printf("Signed in: %s%s%s",
+            (email && email[0]) ? email : "User",
+            (user && user[0]) ? " (@" : "",
+            (user && user[0]) ? user : "");
+        GtkWidget *lbl = gtk_label_new(txt);
+        g_free(txt);
+        gtk_label_set_xalign(GTK_LABEL(lbl), 0.0f);
+        gtk_style_context_add_class(gtk_widget_get_style_context(lbl), "big-sub");
+        gtk_box_pack_start(GTK_BOX(g_app.acc_box), lbl, FALSE, FALSE, 4);
+
+        char *st_txt = g_strdup_printf("Cloud Sync: %s%s",
+            (strcmp(syncing, "true") == 0) ? "Syncing..." : "Ready",
+            (serr && serr[0]) ? serr : "");
+        GtkWidget *slbl = gtk_label_new(st_txt);
+        g_free(st_txt);
+        gtk_label_set_xalign(GTK_LABEL(slbl), 0.0f);
+        gtk_style_context_add_class(gtk_widget_get_style_context(slbl), "track-sub");
+        gtk_box_pack_start(GTK_BOX(g_app.acc_box), slbl, FALSE, FALSE, 4);
+
+        GtkWidget *sync_btn = gtk_button_new_with_label("☁ Sync Now");
+        gtk_style_context_add_class(gtk_widget_get_style_context(sync_btn), "tab-btn");
+        g_signal_connect(sync_btn, "clicked", G_CALLBACK(on_acc_sync_clicked), NULL);
+        gtk_box_pack_start(GTK_BOX(g_app.acc_box), sync_btn, FALSE, FALSE, 6);
+
+        GtkWidget *out_btn = gtk_button_new_with_label("Sign Out");
+        gtk_style_context_add_class(gtk_widget_get_style_context(out_btn), "q-btn");
+        g_signal_connect(out_btn, "clicked", G_CALLBACK(on_acc_signout_clicked), NULL);
+        gtk_box_pack_start(GTK_BOX(g_app.acc_box), out_btn, FALSE, FALSE, 6);
+    } else {
+        GtkWidget *lbl = gtk_label_new("Monochrome Cloud Account");
+        gtk_label_set_xalign(GTK_LABEL(lbl), 0.0f);
+        gtk_style_context_add_class(gtk_widget_get_style_context(lbl), "big-sub");
+        gtk_box_pack_start(GTK_BOX(g_app.acc_box), lbl, FALSE, FALSE, 4);
+
+        GtkWidget *em = gtk_entry_new();
+        gtk_entry_set_placeholder_text(GTK_ENTRY(em), "Email");
+        GtkWidget *pw = gtk_entry_new();
+        gtk_entry_set_placeholder_text(GTK_ENTRY(pw), "Password");
+        gtk_entry_set_visibility(GTK_ENTRY(pw), FALSE);
+        gtk_box_pack_start(GTK_BOX(g_app.acc_box), em, FALSE, FALSE, 4);
+        gtk_box_pack_start(GTK_BOX(g_app.acc_box), pw, FALSE, FALSE, 4);
+
+        GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        GtkWidget *in_btn = gtk_button_new_with_label("Sign In");
+        GtkWidget *up_btn = gtk_button_new_with_label("Sign Up");
+        gtk_style_context_add_class(gtk_widget_get_style_context(in_btn), "qual-btn");
+        gtk_style_context_add_class(gtk_widget_get_style_context(up_btn), "tab-btn");
+        g_object_set_data(G_OBJECT(in_btn), "email-entry", em);
+        g_object_set_data(G_OBJECT(in_btn), "pass-entry", pw);
+        g_object_set_data(G_OBJECT(up_btn), "email-entry", em);
+        g_object_set_data(G_OBJECT(up_btn), "pass-entry", pw);
+        g_signal_connect(in_btn, "clicked", G_CALLBACK(on_acc_signin_clicked), NULL);
+        g_signal_connect(up_btn, "clicked", G_CALLBACK(on_acc_signup_clicked), NULL);
+        gtk_box_pack_start(GTK_BOX(row), in_btn, TRUE, TRUE, 0);
+        gtk_box_pack_start(GTK_BOX(row), up_btn, TRUE, TRUE, 0);
+        gtk_box_pack_start(GTK_BOX(g_app.acc_box), row, FALSE, FALSE, 6);
+    }
+
+    g_free(si);
+    g_free(email);
+    g_free(user);
+    g_free(syncing);
+    g_free(serr);
+    mono_linux_free_str(json);
+    gtk_widget_show_all(g_app.acc_box);
+}
+
+static void on_scr_lastfm_login(GtkButton *b, gpointer d) {
+    GtkWidget *ue = (GtkWidget*)g_object_get_data(G_OBJECT(b), "u-entry");
+    GtkWidget *pe = (GtkWidget*)g_object_get_data(G_OBJECT(b), "p-entry");
+    char *res = mono_linux_scrobble_login_lastfm(g_app.core,
+        gtk_entry_get_text(GTK_ENTRY(ue)), gtk_entry_get_text(GTK_ENTRY(pe)));
+    const char *end = res + strlen(res);
+    char *ok = json_obj_get_str(res, end, "ok");
+    char *err = json_obj_get_str(res, end, "error");
+    gtk_label_set_text(GTK_LABEL(g_app.status_lbl),
+        (strcmp(ok, "true") == 0) ? "Last.fm connected" : (err[0] ? err : "Last.fm failed"));
+    g_free(ok);
+    g_free(err);
+    mono_linux_free_str(res);
+    refresh_scrobble_ui();
+}
+
+static void on_scr_lb_save(GtkButton *b, gpointer d) {
+    GtkWidget *te = (GtkWidget*)g_object_get_data(G_OBJECT(b), "t-entry");
+    GtkWidget *ue = (GtkWidget*)g_object_get_data(G_OBJECT(b), "u-entry");
+    char *res = mono_linux_scrobble_set_listenbrainz(g_app.core,
+        gtk_entry_get_text(GTK_ENTRY(te)), gtk_entry_get_text(GTK_ENTRY(ue)));
+    const char *end = res + strlen(res);
+    char *ok = json_obj_get_str(res, end, "ok");
+    char *err = json_obj_get_str(res, end, "error");
+    gtk_label_set_text(GTK_LABEL(g_app.status_lbl),
+        (strcmp(ok, "true") == 0) ? "ListenBrainz connected" : (err[0] ? err : "ListenBrainz failed"));
+    g_free(ok);
+    g_free(err);
+    mono_linux_free_str(res);
+    refresh_scrobble_ui();
+}
+
+static void on_scr_disc(GtkButton *b, gpointer svc) {
+    mono_linux_scrobble_disconnect(g_app.core, (const char*)svc);
+    refresh_scrobble_ui();
+}
+
+static void refresh_scrobble_ui(void) {
+    if (!g_app.scr_box) return;
+    clear_container(g_app.scr_box);
+    char *json = mono_linux_scrobble_state(g_app.core);
+    const char *end = json + strlen(json);
+    char *qd = json_obj_get_str(json, end, "queued");
+    char *lb_url = json_obj_get_str(json, end, "listenbrainz_url");
+
+    gboolean lfm_conn = FALSE, lb_conn = FALSE;
+    char *lfm_user = NULL, *lb_user = NULL;
+    const char *ae = NULL;
+    const char *as = json_obj_find_val(json, end, "accounts", &ae);
+    if (as && *as == '[') {
+        const char *p = as + 1;
+        while (p < ae && *p) {
+            p = skip_ws(p);
+            if (*p == ']') break;
+            if (*p == ',') { p++; continue; }
+            const char *ve = skip_json_val(p);
+            if (*p == '{') {
+                char *svc = json_obj_get_str(p, ve, "service");
+                char *cn = json_obj_get_str(p, ve, "connected");
+                char *un = json_obj_get_str(p, ve, "username");
+                if (strcmp(svc, "lastfm") == 0 && strcmp(cn, "true") == 0) {
+                    lfm_conn = TRUE;
+                    lfm_user = g_strdup(un);
+                } else if (strcmp(svc, "listenbrainz") == 0 && strcmp(cn, "true") == 0) {
+                    lb_conn = TRUE;
+                    lb_user = g_strdup(un);
+                }
+                g_free(svc);
+                g_free(cn);
+                g_free(un);
+            }
+            p = ve;
+        }
+    }
+
+    char *qtxt = g_strdup_printf("Queued scrobbles: %s", qd);
+    GtkWidget *qlbl = gtk_label_new(qtxt);
+    g_free(qtxt);
+    gtk_label_set_xalign(GTK_LABEL(qlbl), 0.0f);
+    gtk_style_context_add_class(gtk_widget_get_style_context(qlbl), "status-lbl");
+    gtk_box_pack_start(GTK_BOX(g_app.scr_box), qlbl, FALSE, FALSE, 4);
+
+    /* Last.fm */
+    GtkWidget *lfm_hdr = gtk_label_new("Last.fm");
+    gtk_label_set_xalign(GTK_LABEL(lfm_hdr), 0.0f);
+    gtk_style_context_add_class(gtk_widget_get_style_context(lfm_hdr), "big-sub");
+    gtk_box_pack_start(GTK_BOX(g_app.scr_box), lfm_hdr, FALSE, FALSE, 6);
+    if (lfm_conn) {
+        char *t = g_strdup_printf("Connected as %s", lfm_user ? lfm_user : "user");
+        GtkWidget *l = gtk_label_new(t);
+        g_free(t);
+        gtk_label_set_xalign(GTK_LABEL(l), 0.0f);
+        gtk_box_pack_start(GTK_BOX(g_app.scr_box), l, FALSE, FALSE, 2);
+        GtkWidget *db = gtk_button_new_with_label("Disconnect Last.fm");
+        gtk_style_context_add_class(gtk_widget_get_style_context(db), "q-btn");
+        g_signal_connect(db, "clicked", G_CALLBACK(on_scr_disc), (gpointer)"lastfm");
+        gtk_box_pack_start(GTK_BOX(g_app.scr_box), db, FALSE, FALSE, 4);
+    } else {
+        GtkWidget *lu = gtk_entry_new();
+        gtk_entry_set_placeholder_text(GTK_ENTRY(lu), "Last.fm Username");
+        GtkWidget *lp = gtk_entry_new();
+        gtk_entry_set_placeholder_text(GTK_ENTRY(lp), "Last.fm Password");
+        gtk_entry_set_visibility(GTK_ENTRY(lp), FALSE);
+        GtkWidget *lb = gtk_button_new_with_label("Connect Last.fm");
+        gtk_style_context_add_class(gtk_widget_get_style_context(lb), "tab-btn");
+        g_object_set_data(G_OBJECT(lb), "u-entry", lu);
+        g_object_set_data(G_OBJECT(lb), "p-entry", lp);
+        g_signal_connect(lb, "clicked", G_CALLBACK(on_scr_lastfm_login), NULL);
+        gtk_box_pack_start(GTK_BOX(g_app.scr_box), lu, FALSE, FALSE, 2);
+        gtk_box_pack_start(GTK_BOX(g_app.scr_box), lp, FALSE, FALSE, 2);
+        gtk_box_pack_start(GTK_BOX(g_app.scr_box), lb, FALSE, FALSE, 4);
+    }
+
+    /* ListenBrainz */
+    GtkWidget *lb_hdr = gtk_label_new("ListenBrainz");
+    gtk_label_set_xalign(GTK_LABEL(lb_hdr), 0.0f);
+    gtk_style_context_add_class(gtk_widget_get_style_context(lb_hdr), "big-sub");
+    gtk_box_pack_start(GTK_BOX(g_app.scr_box), lb_hdr, FALSE, FALSE, 8);
+    if (lb_conn) {
+        char *t = g_strdup_printf("Connected as %s", lb_user ? lb_user : "token");
+        GtkWidget *l = gtk_label_new(t);
+        g_free(t);
+        gtk_label_set_xalign(GTK_LABEL(l), 0.0f);
+        gtk_box_pack_start(GTK_BOX(g_app.scr_box), l, FALSE, FALSE, 2);
+        GtkWidget *db = gtk_button_new_with_label("Disconnect ListenBrainz");
+        gtk_style_context_add_class(gtk_widget_get_style_context(db), "q-btn");
+        g_signal_connect(db, "clicked", G_CALLBACK(on_scr_disc), (gpointer)"listenbrainz");
+        gtk_box_pack_start(GTK_BOX(g_app.scr_box), db, FALSE, FALSE, 4);
+    } else {
+        GtkWidget *lt = gtk_entry_new();
+        gtk_entry_set_placeholder_text(GTK_ENTRY(lt), "ListenBrainz User Token");
+        GtkWidget *lu = gtk_entry_new();
+        gtk_entry_set_text(GTK_ENTRY(lu), (lb_url && lb_url[0]) ? lb_url : "https://api.listenbrainz.org");
+        GtkWidget *sb = gtk_button_new_with_label("Connect ListenBrainz");
+        gtk_style_context_add_class(gtk_widget_get_style_context(sb), "tab-btn");
+        g_object_set_data(G_OBJECT(sb), "t-entry", lt);
+        g_object_set_data(G_OBJECT(sb), "u-entry", lu);
+        g_signal_connect(sb, "clicked", G_CALLBACK(on_scr_lb_save), NULL);
+        gtk_box_pack_start(GTK_BOX(g_app.scr_box), lt, FALSE, FALSE, 2);
+        gtk_box_pack_start(GTK_BOX(g_app.scr_box), lu, FALSE, FALSE, 2);
+        gtk_box_pack_start(GTK_BOX(g_app.scr_box), sb, FALSE, FALSE, 4);
+    }
+
+    g_free(lfm_user);
+    g_free(lb_user);
+    g_free(qd);
+    g_free(lb_url);
+    mono_linux_free_str(json);
+    gtk_widget_show_all(g_app.scr_box);
+}
+
+static void on_eq_switch_toggled(GObject *sw, GParamSpec *ps, gpointer d) {
+    if (g_app.eq_updating) return;
+    gboolean on = gtk_switch_get_active(GTK_SWITCH(sw));
+    char *json = mono_linux_dsp_toggle(g_app.core, on ? 1 : 0);
+    apply_dsp_to_gst(json);
+    mono_linux_free_str(json);
+}
+
+static void on_eq_preset_clicked(GtkButton *b, gpointer id) {
+    char *json = mono_linux_dsp_apply_preset(g_app.core, (const char*)id);
+    apply_dsp_to_gst(json);
+    mono_linux_free_str(json);
+}
+
+static void on_eq_reset_clicked(GtkButton *b, gpointer d) {
+    char *json = mono_linux_dsp_reset(g_app.core);
+    apply_dsp_to_gst(json);
+    mono_linux_free_str(json);
+}
+
+static void on_eq_slider_changed(GtkRange *range, gpointer idx_p) {
+    if (g_app.eq_updating) return;
+    int idx = GPOINTER_TO_INT(idx_p);
+    double val = gtk_range_get_value(range);
+    char *json = mono_linux_dsp_set_band(g_app.core, idx, val);
+    apply_dsp_to_gst(json);
+    mono_linux_free_str(json);
+}
+
+static void build_eq_ui(void) {
+    clear_container(g_app.eq_box);
+    char *json = mono_linux_dsp_state(g_app.core);
+    const char *end = json + strlen(json);
+
+    GtkWidget *top_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    GtkWidget *lbl = gtk_label_new("10-Band Equalizer");
+    gtk_label_set_xalign(GTK_LABEL(lbl), 0.0f);
+    gtk_style_context_add_class(gtk_widget_get_style_context(lbl), "big-sub");
+    g_app.eq_switch = gtk_switch_new();
+    g_signal_connect(g_app.eq_switch, "notify::active", G_CALLBACK(on_eq_switch_toggled), NULL);
+    GtkWidget *rst = gtk_button_new_with_label("Reset");
+    gtk_style_context_add_class(gtk_widget_get_style_context(rst), "q-btn");
+    g_signal_connect(rst, "clicked", G_CALLBACK(on_eq_reset_clicked), NULL);
+    gtk_box_pack_start(GTK_BOX(top_row), lbl, TRUE, TRUE, 0);
+    gtk_box_pack_end(GTK_BOX(top_row), rst, FALSE, FALSE, 0);
+    gtk_box_pack_end(GTK_BOX(top_row), g_app.eq_switch, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(g_app.eq_box), top_row, FALSE, FALSE, 4);
+
+    /* Presets flow */
+    GtkWidget *pflow = gtk_flow_box_new();
+    gtk_flow_box_set_selection_mode(GTK_FLOW_BOX(pflow), GTK_SELECTION_NONE);
+    gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(pflow), 4);
+    const char *pe = NULL;
+    const char *ps = json_obj_find_val(json, end, "presets", &pe);
+    if (ps && *ps == '[') {
+        const char *p = ps + 1;
+        while (p < pe && *p) {
+            p = skip_ws(p);
+            if (*p == ']') break;
+            if (*p == ',') { p++; continue; }
+            const char *ve = skip_json_val(p);
+            if (*p == '{') {
+                char *pid = json_obj_get_str(p, ve, "id");
+                char *pname = json_obj_get_str(p, ve, "name");
+                GtkWidget *pb = gtk_button_new_with_label(pname);
+                gtk_style_context_add_class(gtk_widget_get_style_context(pb), "sub-btn");
+                g_signal_connect_data(pb, "clicked", G_CALLBACK(on_eq_preset_clicked), pid, (GClosureNotify)g_free, 0);
+                gtk_container_add(GTK_CONTAINER(pflow), pb);
+                g_free(pname);
+            }
+            p = ve;
+        }
+    }
+    gtk_box_pack_start(GTK_BOX(g_app.eq_box), pflow, FALSE, FALSE, 6);
+
+    const char *freq_labels[10] = { "31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k" };
+    for (int i = 0; i < 10; i++) {
+        GtkWidget *brow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        GtkWidget *fl = gtk_label_new(freq_labels[i]);
+        gtk_widget_set_size_request(fl, 42, -1);
+        gtk_style_context_add_class(gtk_widget_get_style_context(fl), "track-sub");
+        GtkWidget *sc = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, -12.0, 12.0, 0.5);
+        gtk_scale_set_value_pos(GTK_SCALE(sc), GTK_POS_RIGHT);
+        g_signal_connect(sc, "value-changed", G_CALLBACK(on_eq_slider_changed), GINT_TO_POINTER(i));
+        g_app.eq_sliders[i] = sc;
+        gtk_box_pack_start(GTK_BOX(brow), fl, FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(brow), sc, TRUE, TRUE, 0);
+        gtk_box_pack_start(GTK_BOX(g_app.eq_box), brow, FALSE, FALSE, 2);
+    }
+
+    apply_dsp_to_gst(json);
+    mono_linux_free_str(json);
+    gtk_widget_show_all(g_app.eq_box);
+}
+
+static void on_open_extras(GtkButton *b, gpointer d) {
+    refresh_account_ui();
+    refresh_scrobble_ui();
+    build_eq_ui();
+    gtk_stack_set_visible_child_name(GTK_STACK(g_app.main_stack), "extras");
+}
+
+static void on_close_extras(GtkButton *b, gpointer d) {
+    gtk_stack_set_visible_child_name(GTK_STACK(g_app.main_stack), "browse");
+}
+
+static void on_extras_subtab(GtkButton *b, gpointer name) {
+    gtk_stack_set_visible_child_name(GTK_STACK(g_app.extras_stack), (const char*)name);
+}
+
 int main(int argc, char **argv) {
     setenv("LD_PRELOAD", "/usr/local/lib/libglx_stub.so", 1);
     setenv("WEBKIT_DISABLE_COMPOSITING_MODE", "1", 1);
@@ -2507,6 +2972,13 @@ int main(int argc, char **argv) {
     g_app.active_lyric_idx = -1;
 
     g_app.playbin = gst_element_factory_make("playbin", "mono-playbin");
+    g_app.eq_elem = gst_element_factory_make("equalizer-10bands", "mono-eq");
+    if (g_app.eq_elem) {
+        g_object_set(g_app.playbin, "audio-filter", g_app.eq_elem, NULL);
+        char *djson = mono_linux_dsp_state(g_app.core);
+        apply_dsp_to_gst(djson);
+        mono_linux_free_str(djson);
+    }
     GstElement *sink = gst_element_factory_make("pulsesink", "mono-pulsesink");
     if (sink) g_object_set(g_app.playbin, "audio-sink", sink, NULL);
     GstBus *bus = gst_element_get_bus(g_app.playbin);
@@ -2545,6 +3017,11 @@ int main(int argc, char **argv) {
     gtk_style_context_add_class(gtk_widget_get_style_context(g_app.quality_btn), "qual-btn");
     g_signal_connect(g_app.quality_btn, "clicked", G_CALLBACK(on_quality_cycle), NULL);
     gtk_box_pack_end(GTK_BOX(hdr), g_app.quality_btn, FALSE, FALSE, 4);
+
+    GtkWidget *gear_btn = gtk_button_new_with_label("⚙");
+    gtk_style_context_add_class(gtk_widget_get_style_context(gear_btn), "q-btn");
+    g_signal_connect(gear_btn, "clicked", G_CALLBACK(on_open_extras), NULL);
+    gtk_box_pack_end(GTK_BOX(hdr), gear_btn, FALSE, FALSE, 2);
     gtk_box_pack_start(GTK_BOX(top), hdr, FALSE, FALSE, 0);
 
     GtkWidget *tabs = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
@@ -2829,6 +3306,63 @@ int main(int argc, char **argv) {
     gtk_box_pack_start(GTK_BOX(q_box), q_scroll, TRUE, TRUE, 0);
     gtk_stack_add_named(GTK_STACK(g_app.np_stack), q_box, "queue");
     gtk_stack_add_named(GTK_STACK(g_app.main_stack), np_root, "now_playing");
+
+    /* ==================== PAGE 4: EXTRAS (ACCOUNT/SCROBBLE/EQ) ==================== */
+    GtkWidget *ex_root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    GtkWidget *ex_top = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_style_context_add_class(gtk_widget_get_style_context(ex_top), "mono-top");
+    gtk_widget_set_margin_start(ex_top, 12);
+    gtk_widget_set_margin_end(ex_top, 12);
+    gtk_widget_set_margin_top(ex_top, 10);
+    gtk_widget_set_margin_bottom(ex_top, 10);
+
+    GtkWidget *ex_back = gtk_button_new_with_label("← Back");
+    gtk_style_context_add_class(gtk_widget_get_style_context(ex_back), "tab-btn");
+    g_signal_connect(ex_back, "clicked", G_CALLBACK(on_close_extras), NULL);
+    gtk_box_pack_start(GTK_BOX(ex_top), ex_back, FALSE, FALSE, 0);
+
+    GtkWidget *ex_t_acc = gtk_button_new_with_label("Account");
+    GtkWidget *ex_t_scr = gtk_button_new_with_label("Scrobble");
+    GtkWidget *ex_t_eq = gtk_button_new_with_label("Equalizer");
+    gtk_style_context_add_class(gtk_widget_get_style_context(ex_t_acc), "tab-btn");
+    gtk_style_context_add_class(gtk_widget_get_style_context(ex_t_scr), "tab-btn");
+    gtk_style_context_add_class(gtk_widget_get_style_context(ex_t_eq), "tab-btn");
+    gtk_box_pack_start(GTK_BOX(ex_top), ex_t_acc, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(ex_top), ex_t_scr, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(ex_top), ex_t_eq, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(ex_root), ex_top, FALSE, FALSE, 0);
+
+    g_app.extras_stack = gtk_stack_new();
+    GtkWidget *ex_sc1 = gtk_scrolled_window_new(NULL, NULL);
+    g_app.acc_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_widget_set_margin_start(g_app.acc_box, 16);
+    gtk_widget_set_margin_end(g_app.acc_box, 16);
+    gtk_widget_set_margin_top(g_app.acc_box, 16);
+    gtk_container_add(GTK_CONTAINER(ex_sc1), g_app.acc_box);
+    gtk_stack_add_named(GTK_STACK(g_app.extras_stack), ex_sc1, "account");
+
+    GtkWidget *ex_sc2 = gtk_scrolled_window_new(NULL, NULL);
+    g_app.scr_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_widget_set_margin_start(g_app.scr_box, 16);
+    gtk_widget_set_margin_end(g_app.scr_box, 16);
+    gtk_widget_set_margin_top(g_app.scr_box, 16);
+    gtk_container_add(GTK_CONTAINER(ex_sc2), g_app.scr_box);
+    gtk_stack_add_named(GTK_STACK(g_app.extras_stack), ex_sc2, "scrobble");
+
+    GtkWidget *ex_sc3 = gtk_scrolled_window_new(NULL, NULL);
+    g_app.eq_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_widget_set_margin_start(g_app.eq_box, 16);
+    gtk_widget_set_margin_end(g_app.eq_box, 16);
+    gtk_widget_set_margin_top(g_app.eq_box, 16);
+    gtk_container_add(GTK_CONTAINER(ex_sc3), g_app.eq_box);
+    gtk_stack_add_named(GTK_STACK(g_app.extras_stack), ex_sc3, "eq");
+
+    g_signal_connect(ex_t_acc, "clicked", G_CALLBACK(on_extras_subtab), (gpointer)"account");
+    g_signal_connect(ex_t_scr, "clicked", G_CALLBACK(on_extras_subtab), (gpointer)"scrobble");
+    g_signal_connect(ex_t_eq, "clicked", G_CALLBACK(on_extras_subtab), (gpointer)"eq");
+
+    gtk_box_pack_start(GTK_BOX(ex_root), g_app.extras_stack, TRUE, TRUE, 0);
+    gtk_stack_add_named(GTK_STACK(g_app.main_stack), ex_root, "extras");
 
     /* Signals */
     g_signal_connect(g_app.search_entry, "activate", G_CALLBACK(on_search_trigger), NULL);
