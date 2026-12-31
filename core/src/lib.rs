@@ -21,6 +21,7 @@ mod http;
 mod json;
 mod legacy;
 mod library;
+mod linux_ffi;
 mod links;
 mod listener;
 mod lyrics;
