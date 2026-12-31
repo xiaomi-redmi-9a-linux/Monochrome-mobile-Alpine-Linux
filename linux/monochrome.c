@@ -28,6 +28,17 @@ extern char* mono_linux_playlist_create(MonoLinuxHandle *handle, const char *nam
 extern void mono_linux_playlist_delete(MonoLinuxHandle *handle, const char *id);
 extern int mono_linux_playlist_add_track(MonoLinuxHandle *handle, const char *playlist_id, const char *track_json);
 extern void mono_linux_playlist_remove_track(MonoLinuxHandle *handle, const char *playlist_id, const char *track_id, int index);
+extern int mono_linux_download_track(MonoLinuxHandle *handle, const char *track_json);
+extern char* mono_linux_downloads_list(MonoLinuxHandle *handle);
+extern void mono_linux_download_remove(MonoLinuxHandle *handle, const char *track_id);
+extern void mono_linux_download_retry(MonoLinuxHandle *handle);
+extern char* mono_linux_radio(MonoLinuxHandle *handle, const char *track_json);
+extern char* mono_linux_home_overview(MonoLinuxHandle *handle);
+extern char* mono_linux_podcasts_top(MonoLinuxHandle *handle, const char *query);
+extern char* mono_linux_podcast_show(MonoLinuxHandle *handle, const char *show_id);
+extern char* mono_linux_unreleased_artists(MonoLinuxHandle *handle);
+extern char* mono_linux_unreleased_artist(MonoLinuxHandle *handle, const char *sheet_id);
+extern char* mono_linux_unreleased_project(MonoLinuxHandle *handle, const char *sheet_id, const char *era);
 extern char* mono_linux_resolve_stream(MonoLinuxHandle *handle, const char *track_id, const char *quality);
 extern char* mono_linux_fetch_lyrics(MonoLinuxHandle *handle, const char *track_json);
 extern uint8_t* mono_linux_fetch_url(const char *url, size_t *out_len);
@@ -352,7 +363,10 @@ enum {
     ROW_TRACK = 1,
     ROW_ALBUM = 2,
     ROW_ARTIST = 3,
-    ROW_PLAYLIST = 4
+    ROW_PLAYLIST = 4,
+    ROW_PODCAST = 5,
+    ROW_UNRELEASED_ARTIST = 6,
+    ROW_UNRELEASED_ERA = 7
 };
 
 typedef struct {
@@ -361,6 +375,7 @@ typedef struct {
     GPtrArray *track_pool; /* weak ref to the list's track pool */
     char *id;
     char *title;
+    char *extra;
 } RowAction;
 
 static void row_action_free(gpointer data, GClosure *closure) {
@@ -368,6 +383,7 @@ static void row_action_free(gpointer data, GClosure *closure) {
     if (!ra) return;
     g_free(ra->id);
     g_free(ra->title);
+    g_free(ra->extra);
     g_free(ra);
 }
 
@@ -442,7 +458,8 @@ typedef struct {
     gboolean is_playing;
     int current_tab;     /* 0=Search, 1=Discover, 2=Library, 3=Playlists */
     int search_filter;   /* 0=Tracks, 1=Albums, 2=Artists */
-    int library_filter;  /* 0=Liked, 1=Albums, 2=Artists, 3=History */
+    int discover_filter; /* 0=Songs, 1=Albums, 2=Artists, 3=Podcasts, 4=Unreleased */
+    int library_filter;  /* 0=Liked, 1=Albums, 2=Artists, 3=History, 4=Downloads */
     int quality_idx;     /* 0=low, 1=high, 2=lossless */
     gboolean shuffle;
     int repeat_mode;     /* 0=off, 1=all, 2=one */
@@ -500,7 +517,12 @@ static void refresh_queue_ui(AppState *app);
 static void open_album_detail(const char *album_id, const char *title);
 static void open_artist_detail(const char *artist_id, const char *name);
 static void open_playlist_detail(int pl_idx);
+static void open_podcast_detail(const char *show_id, const char *title);
+static void open_unreleased_artist_detail(const char *sheet_id, const char *name);
+static void open_unreleased_project_detail(const char *sheet_id, const char *era);
 static void load_playlists_tab(AppState *app);
+static void load_discover_view(AppState *app);
+static void render_library_view(AppState *app);
 
 static void set_queue_and_play(GPtrArray *pool, int idx) {
     if (!pool || idx < 0 || idx >= (int)pool->len) return;
@@ -642,6 +664,57 @@ static void on_np_add_pl_clicked(GtkButton *b, gpointer d) {
     on_add_to_playlist_clicked(b, t);
 }
 
+static void on_download_track_clicked(GtkButton *b, gpointer user_data) {
+    TrackItem *t = (TrackItem*)user_data;
+    if (!t || !t->raw_json || t->raw_json[0] != '{') return;
+    if (mono_linux_download_track(g_app.core, t->raw_json)) {
+        gtk_button_set_label(b, "✓");
+        gtk_label_set_text(GTK_LABEL(g_app.status_lbl), "Queued for offline download");
+    }
+}
+
+static void on_np_dl_clicked(GtkButton *b, gpointer d) {
+    if (!g_app.queue || g_app.queue_idx < 0 || g_app.queue_idx >= (int)g_app.queue->len) return;
+    TrackItem *t = (TrackItem*)g_ptr_array_index(g_app.queue, g_app.queue_idx);
+    on_download_track_clicked(b, t);
+}
+
+typedef struct {
+    GPtrArray *tracks;
+} RadioResult;
+
+static gboolean on_radio_ready(gpointer data) {
+    RadioResult *rr = (RadioResult*)data;
+    if (rr->tracks && rr->tracks->len > 0) {
+        set_queue_and_play(rr->tracks, 0);
+        gtk_label_set_text(GTK_LABEL(g_app.status_lbl), "Playing Radio Mix");
+    } else {
+        gtk_label_set_text(GTK_LABEL(g_app.status_lbl), "No radio tracks found");
+    }
+    if (rr->tracks) g_ptr_array_unref(rr->tracks);
+    g_free(rr);
+    return FALSE;
+}
+
+static gpointer radio_worker(gpointer data) {
+    char *raw = (char*)data;
+    char *json = mono_linux_radio(g_app.core, raw);
+    RadioResult *rr = g_new0(RadioResult, 1);
+    rr->tracks = parse_tracks_array(json, NULL);
+    mono_linux_free_str(json);
+    g_free(raw);
+    g_idle_add(on_radio_ready, rr);
+    return NULL;
+}
+
+static void on_np_radio_clicked(GtkButton *b, gpointer d) {
+    if (!g_app.queue || g_app.queue_idx < 0 || g_app.queue_idx >= (int)g_app.queue->len) return;
+    TrackItem *t = (TrackItem*)g_ptr_array_index(g_app.queue, g_app.queue_idx);
+    if (!t->raw_json || t->raw_json[0] != '{') return;
+    gtk_label_set_text(GTK_LABEL(g_app.status_lbl), "Starting Radio...");
+    g_thread_new("mono-radio", radio_worker, g_strdup(t->raw_json));
+}
+
 static void on_list_row_activated(GtkListBox *box, GtkListBoxRow *row, gpointer user_data) {
     GtkWidget *child = gtk_bin_get_child(GTK_BIN(row));
     if (!child) return;
@@ -656,6 +729,12 @@ static void on_list_row_activated(GtkListBox *box, GtkListBoxRow *row, gpointer 
         open_artist_detail(ra->id, ra->title);
     } else if (ra->kind == ROW_PLAYLIST) {
         open_playlist_detail(ra->index);
+    } else if (ra->kind == ROW_PODCAST) {
+        open_podcast_detail(ra->id, ra->title);
+    } else if (ra->kind == ROW_UNRELEASED_ARTIST) {
+        open_unreleased_artist_detail(ra->id, ra->title);
+    } else if (ra->kind == ROW_UNRELEASED_ERA) {
+        open_unreleased_project_detail(ra->id, ra->extra);
     }
 }
 
@@ -737,6 +816,11 @@ static void add_track_row(GtkWidget *list_box, GPtrArray *pool, int idx, TrackIt
     gtk_style_context_add_class(gtk_widget_get_style_context(pl_btn), "q-btn");
     g_signal_connect(pl_btn, "clicked", G_CALLBACK(on_add_to_playlist_clicked), t);
     gtk_box_pack_end(GTK_BOX(row_box), pl_btn, FALSE, FALSE, 0);
+
+    GtkWidget *dl_btn = gtk_button_new_with_label("⬇");
+    gtk_style_context_add_class(gtk_widget_get_style_context(dl_btn), "q-btn");
+    g_signal_connect(dl_btn, "clicked", G_CALLBACK(on_download_track_clicked), t);
+    gtk_box_pack_end(GTK_BOX(row_box), dl_btn, FALSE, FALSE, 0);
 
     GtkWidget *q_btn = gtk_button_new_with_label("+Q");
     gtk_style_context_add_class(gtk_widget_get_style_context(q_btn), "q-btn");
@@ -940,6 +1024,17 @@ static gpointer home_worker(gpointer data) {
     return NULL;
 }
 
+static void on_dl_remove_clicked(GtkButton *b, gpointer id) {
+    if (id) mono_linux_download_remove(g_app.core, (const char*)id);
+    render_library_view(&g_app);
+}
+
+static void on_dl_retry_clicked(GtkButton *b, gpointer d) {
+    mono_linux_download_retry(g_app.core);
+    gtk_label_set_text(GTK_LABEL(g_app.status_lbl), "Retrying failed downloads...");
+    render_library_view(&g_app);
+}
+
 static void render_library_view(AppState *app) {
     char *json = mono_linux_library_overview(app->core);
     const char *end = json + strlen(json);
@@ -971,7 +1066,7 @@ static void render_library_view(AppState *app) {
                 add_album_row(app->list_box, (AlbumItem*)g_ptr_array_index(arr, i));
         }
         gtk_widget_show_all(app->list_box);
-    } else {
+    } else if (app->library_filter == 2) {
         const char *vs = json_obj_find_val(json, end, "artists", &ve);
         GPtrArray *arr = parse_artists_array(vs, ve);
         if (app->browse_artists) g_ptr_array_unref(app->browse_artists);
@@ -987,6 +1082,84 @@ static void render_library_view(AppState *app) {
             for (guint i = 0; i < arr->len; i++)
                 add_artist_row(app->list_box, (ArtistItem*)g_ptr_array_index(arr, i));
         }
+        gtk_widget_show_all(app->list_box);
+    } else {
+        char *djson = mono_linux_downloads_list(app->core);
+        GPtrArray *arr = parse_tracks_array(djson, NULL);
+        if (app->browse_tracks) g_ptr_array_unref(app->browse_tracks);
+        app->browse_tracks = arr;
+        char *st = g_strdup_printf("Downloads: %u", arr->len);
+        gtk_label_set_text(GTK_LABEL(app->status_lbl), st);
+        g_free(st);
+
+        GtkWidget *retry_btn = gtk_button_new_with_label("↻ Retry Failed / Refresh");
+        gtk_style_context_add_class(gtk_widget_get_style_context(retry_btn), "tab-btn");
+        gtk_widget_set_margin_start(retry_btn, 12);
+        gtk_widget_set_margin_end(retry_btn, 12);
+        gtk_widget_set_margin_top(retry_btn, 8);
+        gtk_widget_set_margin_bottom(retry_btn, 4);
+        g_signal_connect(retry_btn, "clicked", G_CALLBACK(on_dl_retry_clicked), NULL);
+        gtk_container_add(GTK_CONTAINER(app->list_box), retry_btn);
+
+        const char *p = skip_ws(djson);
+        if (*p == '[') {
+            p++;
+            guint idx = 0;
+            while (*p && idx < arr->len) {
+                p = skip_ws(p);
+                if (*p == ']') break;
+                if (*p == ',') { p++; continue; }
+                const char *end_o = skip_json_val(p);
+                if (*p == '{') {
+                    TrackItem *t = (TrackItem*)g_ptr_array_index(arr, idx);
+                    char *dst = json_obj_get_str(p, end_o, "state");
+                    char *by = json_obj_get_str(p, end_o, "bytes");
+                    gint64 bytes = g_ascii_strtoll(by, NULL, 10);
+                    g_free(by);
+
+                    GtkWidget *row_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+                    gtk_widget_set_margin_start(row_box, 12);
+                    gtk_widget_set_margin_end(row_box, 8);
+                    gtk_widget_set_margin_top(row_box, 10);
+                    gtk_widget_set_margin_bottom(row_box, 10);
+
+                    RowAction *ra = g_new0(RowAction, 1);
+                    ra->kind = ROW_TRACK;
+                    ra->index = (int)idx;
+                    ra->track_pool = arr;
+                    g_object_set_data_full(G_OBJECT(row_box), "row-action", ra, (GDestroyNotify)row_action_free);
+
+                    GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+                    gtk_widget_set_hexpand(vbox, TRUE);
+                    GtkWidget *title = gtk_label_new(t->title);
+                    gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
+                    gtk_label_set_ellipsize(GTK_LABEL(title), PANGO_ELLIPSIZE_END);
+                    gtk_style_context_add_class(gtk_widget_get_style_context(title), "track-title");
+
+                    char *sub_txt = g_strdup_printf("%s  •  %s (%.1f MB)",
+                        (t->artist && t->artist[0]) ? t->artist : "Unknown",
+                        dst, (double)bytes / (1024.0 * 1024.0));
+                    GtkWidget *sub = gtk_label_new(sub_txt);
+                    g_free(sub_txt);
+                    g_free(dst);
+                    gtk_label_set_xalign(GTK_LABEL(sub), 0.0f);
+                    gtk_style_context_add_class(gtk_widget_get_style_context(sub), "track-sub");
+
+                    gtk_box_pack_start(GTK_BOX(vbox), title, FALSE, FALSE, 0);
+                    gtk_box_pack_start(GTK_BOX(vbox), sub, FALSE, FALSE, 0);
+                    gtk_box_pack_start(GTK_BOX(row_box), vbox, TRUE, TRUE, 0);
+
+                    GtkWidget *rm_btn = gtk_button_new_with_label("✕");
+                    gtk_style_context_add_class(gtk_widget_get_style_context(rm_btn), "q-btn");
+                    g_signal_connect(rm_btn, "clicked", G_CALLBACK(on_dl_remove_clicked), t->id);
+                    gtk_box_pack_end(GTK_BOX(row_box), rm_btn, FALSE, FALSE, 0);
+                    gtk_container_add(GTK_CONTAINER(app->list_box), row_box);
+                    idx++;
+                }
+                p = end_o;
+            }
+        }
+        mono_linux_free_str(djson);
         gtk_widget_show_all(app->list_box);
     }
     mono_linux_free_str(json);
@@ -1219,6 +1392,311 @@ static void open_artist_detail(const char *artist_id, const char *name) {
     g_thread_new("mono-artist", artist_detail_worker, g_strdup(artist_id));
 }
 
+static gpointer podcast_detail_worker(gpointer data) {
+    char *id = (char*)data;
+    char *json = mono_linux_podcast_show(g_app.core, id);
+    const char *end = json + strlen(json);
+    const char *te = NULL;
+    const char *tr = json_obj_find_val(json, end, "tracks", &te);
+
+    DetailResult *dr = g_new0(DetailResult, 1);
+    dr->kind = 3; /* hide Save button */
+    dr->id = id;
+    dr->title = json_obj_get_str(json, end, "title");
+    dr->sub = json_obj_get_str(json, end, "author");
+    dr->tracks = parse_tracks_array(tr, te);
+    mono_linux_free_str(json);
+    g_idle_add(on_detail_ready, dr);
+    return NULL;
+}
+
+static void open_podcast_detail(const char *show_id, const char *title) {
+    gtk_label_set_text(GTK_LABEL(g_app.detail_title_lbl), title ? title : "Podcast");
+    gtk_label_set_text(GTK_LABEL(g_app.detail_sub_lbl), "Loading episodes...");
+    gtk_widget_hide(g_app.detail_save_btn);
+    clear_container(g_app.detail_list);
+    gtk_stack_set_visible_child_name(GTK_STACK(g_app.main_stack), "detail");
+    g_thread_new("mono-pod-show", podcast_detail_worker, g_strdup(show_id));
+}
+
+typedef struct {
+    char *sheet_id;
+    char *name;
+    char *json;
+} UnreleasedArtistRes;
+
+static gboolean on_unreleased_artist_ready(gpointer data) {
+    UnreleasedArtistRes *ur = (UnreleasedArtistRes*)data;
+    const char *end = ur->json + strlen(ur->json);
+    const char *ee = NULL;
+    const char *es = json_obj_find_val(ur->json, end, "eras", &ee);
+
+    gtk_label_set_text(GTK_LABEL(g_app.detail_title_lbl), ur->name ? ur->name : "Unreleased");
+    gtk_label_set_text(GTK_LABEL(g_app.detail_sub_lbl), "Unreleased Eras");
+    gtk_widget_hide(g_app.detail_save_btn);
+    gtk_widget_set_sensitive(g_app.detail_play_btn, FALSE);
+    clear_container(g_app.detail_list);
+
+    if (es && *es == '[') {
+        const char *p = es + 1;
+        while (p < ee && *p) {
+            p = skip_ws(p);
+            if (*p == ']') break;
+            if (*p == ',') { p++; continue; }
+            const char *ve = skip_json_val(p);
+            if (*p == '{') {
+                char *ename = json_obj_get_str(p, ve, "name");
+                char *tl = json_obj_get_str(p, ve, "timeline");
+                char *av = json_obj_get_str(p, ve, "available_count");
+
+                GtkWidget *row_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+                gtk_widget_set_margin_start(row_box, 12);
+                gtk_widget_set_margin_end(row_box, 12);
+                gtk_widget_set_margin_top(row_box, 10);
+                gtk_widget_set_margin_bottom(row_box, 10);
+
+                RowAction *ra = g_new0(RowAction, 1);
+                ra->kind = ROW_UNRELEASED_ERA;
+                ra->id = g_strdup(ur->sheet_id);
+                ra->extra = g_strdup(ename);
+                g_object_set_data_full(G_OBJECT(row_box), "row-action", ra, (GDestroyNotify)row_action_free);
+
+                GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+                gtk_widget_set_hexpand(vbox, TRUE);
+                GtkWidget *t = gtk_label_new(ename);
+                gtk_label_set_xalign(GTK_LABEL(t), 0.0f);
+                gtk_style_context_add_class(gtk_widget_get_style_context(t), "track-title");
+                char *sub = g_strdup_printf("%s%s%s tracks", tl, (tl && tl[0]) ? " • " : "", av);
+                GtkWidget *s = gtk_label_new(sub);
+                g_free(sub);
+                gtk_label_set_xalign(GTK_LABEL(s), 0.0f);
+                gtk_style_context_add_class(gtk_widget_get_style_context(s), "track-sub");
+                gtk_box_pack_start(GTK_BOX(vbox), t, FALSE, FALSE, 0);
+                gtk_box_pack_start(GTK_BOX(vbox), s, FALSE, FALSE, 0);
+                gtk_box_pack_start(GTK_BOX(row_box), vbox, TRUE, TRUE, 0);
+                gtk_container_add(GTK_CONTAINER(g_app.detail_list), row_box);
+                g_free(ename);
+                g_free(tl);
+                g_free(av);
+            }
+            p = ve;
+        }
+    }
+    gtk_widget_show_all(g_app.detail_list);
+    mono_linux_free_str(ur->json);
+    g_free(ur->sheet_id);
+    g_free(ur->name);
+    g_free(ur);
+    return FALSE;
+}
+
+static gpointer unreleased_artist_worker(gpointer data) {
+    char *sid = (char*)data;
+    char *json = mono_linux_unreleased_artist(g_app.core, sid);
+    const char *end = json + strlen(json);
+    UnreleasedArtistRes *ur = g_new0(UnreleasedArtistRes, 1);
+    ur->sheet_id = sid;
+    ur->name = json_obj_get_str(json, end, "name");
+    ur->json = json;
+    g_idle_add(on_unreleased_artist_ready, ur);
+    return NULL;
+}
+
+static void open_unreleased_artist_detail(const char *sheet_id, const char *name) {
+    gtk_label_set_text(GTK_LABEL(g_app.detail_title_lbl), name ? name : "Unreleased");
+    gtk_label_set_text(GTK_LABEL(g_app.detail_sub_lbl), "Loading eras...");
+    clear_container(g_app.detail_list);
+    gtk_stack_set_visible_child_name(GTK_STACK(g_app.main_stack), "detail");
+    g_thread_new("mono-unr-art", unreleased_artist_worker, g_strdup(sheet_id));
+}
+
+typedef struct {
+    char *sheet_id;
+    char *era;
+} UnreleasedProjReq;
+
+static gpointer unreleased_proj_worker(gpointer data) {
+    UnreleasedProjReq *req = (UnreleasedProjReq*)data;
+    char *json = mono_linux_unreleased_project(g_app.core, req->sheet_id, req->era);
+    const char *end = json + strlen(json);
+    const char *te = NULL;
+    const char *tr = json_obj_find_val(json, end, "tracks", &te);
+
+    DetailResult *dr = g_new0(DetailResult, 1);
+    dr->kind = 3;
+    dr->id = g_strdup(req->sheet_id);
+    dr->title = json_obj_get_str(json, end, "title");
+    dr->sub = json_obj_get_str(json, end, "artist");
+    dr->tracks = parse_tracks_array(tr, te);
+    mono_linux_free_str(json);
+    g_free(req->sheet_id);
+    g_free(req->era);
+    g_free(req);
+    g_idle_add(on_detail_ready, dr);
+    return NULL;
+}
+
+static void open_unreleased_project_detail(const char *sheet_id, const char *era) {
+    gtk_label_set_text(GTK_LABEL(g_app.detail_title_lbl), era ? era : "Project");
+    gtk_label_set_text(GTK_LABEL(g_app.detail_sub_lbl), "Loading tracks...");
+    clear_container(g_app.detail_list);
+    gtk_stack_set_visible_child_name(GTK_STACK(g_app.main_stack), "detail");
+    UnreleasedProjReq *req = g_new0(UnreleasedProjReq, 1);
+    req->sheet_id = g_strdup(sheet_id);
+    req->era = g_strdup(era);
+    g_thread_new("mono-unr-proj", unreleased_proj_worker, req);
+}
+
+/* Discover worker for Podcasts & Unreleased */
+typedef struct {
+    int kind; /* 3=podcasts, 4=unreleased */
+    char *json;
+} DiscoverExtraRes;
+
+static gboolean on_discover_extra_ready(gpointer data) {
+    DiscoverExtraRes *res = (DiscoverExtraRes*)data;
+    if (g_app.current_tab == 1 && g_app.discover_filter == res->kind) {
+        clear_container(g_app.list_box);
+        const char *p = skip_ws(res->json);
+        int count = 0;
+        if (*p == '[') {
+            p++;
+            while (*p) {
+                p = skip_ws(p);
+                if (*p == ']') break;
+                if (*p == ',') { p++; continue; }
+                const char *ve = skip_json_val(p);
+                if (*p == '{') {
+                    GtkWidget *row_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+                    gtk_widget_set_margin_start(row_box, 12);
+                    gtk_widget_set_margin_end(row_box, 12);
+                    gtk_widget_set_margin_top(row_box, 10);
+                    gtk_widget_set_margin_bottom(row_box, 10);
+
+                    RowAction *ra = g_new0(RowAction, 1);
+                    if (res->kind == 3) {
+                        char *id = json_obj_get_str(p, ve, "id");
+                        char *title = json_obj_get_str(p, ve, "title");
+                        char *auth = json_obj_get_str(p, ve, "author");
+                        ra->kind = ROW_PODCAST;
+                        ra->id = id;
+                        ra->title = g_strdup(title);
+                        g_object_set_data_full(G_OBJECT(row_box), "row-action", ra, (GDestroyNotify)row_action_free);
+
+                        GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+                        gtk_widget_set_hexpand(vbox, TRUE);
+                        GtkWidget *tl = gtk_label_new(title);
+                        gtk_label_set_xalign(GTK_LABEL(tl), 0.0f);
+                        gtk_label_set_ellipsize(GTK_LABEL(tl), PANGO_ELLIPSIZE_END);
+                        gtk_style_context_add_class(gtk_widget_get_style_context(tl), "track-title");
+                        GtkWidget *sl = gtk_label_new(auth);
+                        gtk_label_set_xalign(GTK_LABEL(sl), 0.0f);
+                        gtk_style_context_add_class(gtk_widget_get_style_context(sl), "track-sub");
+                        gtk_box_pack_start(GTK_BOX(vbox), tl, FALSE, FALSE, 0);
+                        gtk_box_pack_start(GTK_BOX(vbox), sl, FALSE, FALSE, 0);
+                        gtk_box_pack_start(GTK_BOX(row_box), vbox, TRUE, TRUE, 0);
+                        g_free(title);
+                        g_free(auth);
+                    } else {
+                        char *sid = json_obj_get_str(p, ve, "sheet_id");
+                        char *name = json_obj_get_str(p, ve, "name");
+                        ra->kind = ROW_UNRELEASED_ARTIST;
+                        ra->id = sid;
+                        ra->title = g_strdup(name);
+                        g_object_set_data_full(G_OBJECT(row_box), "row-action", ra, (GDestroyNotify)row_action_free);
+
+                        GtkWidget *tl = gtk_label_new(name);
+                        gtk_label_set_xalign(GTK_LABEL(tl), 0.0f);
+                        gtk_style_context_add_class(gtk_widget_get_style_context(tl), "track-title");
+                        gtk_box_pack_start(GTK_BOX(row_box), tl, TRUE, TRUE, 0);
+                        g_free(name);
+                    }
+                    gtk_container_add(GTK_CONTAINER(g_app.list_box), row_box);
+                    count++;
+                }
+                p = ve;
+            }
+        }
+        char *st = g_strdup_printf("%s: %d", (res->kind == 3) ? "Podcasts" : "Unreleased", count);
+        gtk_label_set_text(GTK_LABEL(g_app.status_lbl), st);
+        g_free(st);
+        gtk_widget_show_all(g_app.list_box);
+    }
+    mono_linux_free_str(res->json);
+    g_free(res);
+    return FALSE;
+}
+
+static gpointer podcasts_worker(gpointer data) {
+    char *q = (char*)data;
+    char *json = mono_linux_podcasts_top(g_app.core, q ? q : "");
+    g_free(q);
+    DiscoverExtraRes *res = g_new0(DiscoverExtraRes, 1);
+    res->kind = 3;
+    res->json = json;
+    g_idle_add(on_discover_extra_ready, res);
+    return NULL;
+}
+
+static gpointer unreleased_worker(gpointer data) {
+    char *json = mono_linux_unreleased_artists(g_app.core);
+    DiscoverExtraRes *res = g_new0(DiscoverExtraRes, 1);
+    res->kind = 4;
+    res->json = json;
+    g_idle_add(on_discover_extra_ready, res);
+    return NULL;
+}
+
+static void load_discover_view(AppState *app) {
+    if (app->discover_filter == 3) {
+        gtk_label_set_text(GTK_LABEL(app->status_lbl), "Loading Podcasts...");
+        g_thread_new("mono-podcasts", podcasts_worker, g_strdup(""));
+        return;
+    }
+    if (app->discover_filter == 4) {
+        gtk_label_set_text(GTK_LABEL(app->status_lbl), "Loading Unreleased...");
+        g_thread_new("mono-unreleased", unreleased_worker, NULL);
+        return;
+    }
+
+    char *json = mono_linux_home_overview(app->core);
+    const char *end = json + strlen(json);
+    const char *ve = NULL;
+    clear_container(app->list_box);
+
+    if (app->discover_filter == 0) {
+        const char *vs = json_obj_find_val(json, end, "songs", &ve);
+        GPtrArray *arr = parse_tracks_array(vs, ve);
+        char *st = g_strdup_printf("Discover Songs: %u", arr->len);
+        gtk_label_set_text(GTK_LABEL(app->status_lbl), st);
+        g_free(st);
+        populate_browse_tracks(app, arr);
+    } else if (app->discover_filter == 1) {
+        const char *vs = json_obj_find_val(json, end, "albums", &ve);
+        GPtrArray *arr = parse_albums_array(vs, ve);
+        if (app->browse_albums) g_ptr_array_unref(app->browse_albums);
+        app->browse_albums = arr;
+        char *st = g_strdup_printf("Discover Albums: %u", arr->len);
+        gtk_label_set_text(GTK_LABEL(app->status_lbl), st);
+        g_free(st);
+        for (guint i = 0; i < arr->len; i++)
+            add_album_row(app->list_box, (AlbumItem*)g_ptr_array_index(arr, i));
+        gtk_widget_show_all(app->list_box);
+    } else {
+        const char *vs = json_obj_find_val(json, end, "artists", &ve);
+        GPtrArray *arr = parse_artists_array(vs, ve);
+        if (app->browse_artists) g_ptr_array_unref(app->browse_artists);
+        app->browse_artists = arr;
+        char *st = g_strdup_printf("Discover Artists: %u", arr->len);
+        gtk_label_set_text(GTK_LABEL(app->status_lbl), st);
+        g_free(st);
+        for (guint i = 0; i < arr->len; i++)
+            add_artist_row(app->list_box, (ArtistItem*)g_ptr_array_index(arr, i));
+        gtk_widget_show_all(app->list_box);
+    }
+    mono_linux_free_str(json);
+}
+
 static void open_playlist_detail(int pl_idx) {
     if (!g_app.playlists || pl_idx < 0 || pl_idx >= (int)g_app.playlists->len) return;
     PlaylistItem *pl = (PlaylistItem*)g_ptr_array_index(g_app.playlists, (guint)pl_idx);
@@ -1270,6 +1748,11 @@ static void on_detail_back(GtkButton *b, gpointer d) {
 }
 
 /* --- Sub-filter bar (Search / Library) --- */
+static void on_discover_filter_btn(GtkButton *b, gpointer val) {
+    g_app.discover_filter = GPOINTER_TO_INT(val);
+    load_discover_view(&g_app);
+}
+
 static void on_search_filter_btn(GtkButton *b, gpointer val) {
     g_app.search_filter = GPOINTER_TO_INT(val);
     render_search_view(&g_app);
@@ -1291,9 +1774,18 @@ static void rebuild_sub_bar(AppState *app) {
             gtk_box_pack_start(GTK_BOX(app->sub_bar), btn, TRUE, TRUE, 0);
         }
         gtk_widget_show_all(app->sub_bar);
+    } else if (app->current_tab == 1) {
+        const char *labels[] = { "Songs", "Albums", "Artists", "Podcasts", "Unreleased" };
+        for (int i = 0; i < 5; i++) {
+            GtkWidget *btn = gtk_button_new_with_label(labels[i]);
+            gtk_style_context_add_class(gtk_widget_get_style_context(btn), "sub-btn");
+            g_signal_connect(btn, "clicked", G_CALLBACK(on_discover_filter_btn), GINT_TO_POINTER(i));
+            gtk_box_pack_start(GTK_BOX(app->sub_bar), btn, TRUE, TRUE, 0);
+        }
+        gtk_widget_show_all(app->sub_bar);
     } else if (app->current_tab == 2) {
-        const char *labels[] = { "Liked", "Albums", "Artists", "History" };
-        for (int i = 0; i < 4; i++) {
+        const char *labels[] = { "Liked", "Albums", "Artists", "History", "Downloads" };
+        for (int i = 0; i < 5; i++) {
             GtkWidget *btn = gtk_button_new_with_label(labels[i]);
             gtk_style_context_add_class(gtk_widget_get_style_context(btn), "sub-btn");
             g_signal_connect(btn, "clicked", G_CALLBACK(on_library_filter_btn), GINT_TO_POINTER(i));
@@ -1659,8 +2151,7 @@ static void on_tab_home(GtkButton *b, gpointer d) {
     g_app.current_tab = 1;
     gtk_widget_hide(g_app.search_box);
     rebuild_sub_bar(&g_app);
-    gtk_label_set_text(GTK_LABEL(g_app.status_lbl), "Loading Discover...");
-    g_thread_new("mono-home", home_worker, NULL);
+    load_discover_view(&g_app);
 }
 static void on_tab_library(GtkButton *b, gpointer d) {
     g_app.current_tab = 2;
@@ -2187,6 +2678,16 @@ int main(int argc, char **argv) {
     gtk_box_pack_start(GTK_BOX(np_top), np_t_player, TRUE, TRUE, 0);
     gtk_box_pack_start(GTK_BOX(np_top), np_t_lyrics, TRUE, TRUE, 0);
     gtk_box_pack_start(GTK_BOX(np_top), np_t_queue, TRUE, TRUE, 0);
+
+    GtkWidget *np_radio_btn = gtk_button_new_with_label("📻");
+    gtk_style_context_add_class(gtk_widget_get_style_context(np_radio_btn), "q-btn");
+    g_signal_connect(np_radio_btn, "clicked", G_CALLBACK(on_np_radio_clicked), NULL);
+    gtk_box_pack_end(GTK_BOX(np_top), np_radio_btn, FALSE, FALSE, 0);
+
+    GtkWidget *np_dl_btn = gtk_button_new_with_label("⬇");
+    gtk_style_context_add_class(gtk_widget_get_style_context(np_dl_btn), "q-btn");
+    g_signal_connect(np_dl_btn, "clicked", G_CALLBACK(on_np_dl_clicked), NULL);
+    gtk_box_pack_end(GTK_BOX(np_top), np_dl_btn, FALSE, FALSE, 0);
 
     GtkWidget *np_pl_btn = gtk_button_new_with_label("+P");
     gtk_style_context_add_class(gtk_widget_get_style_context(np_pl_btn), "q-btn");

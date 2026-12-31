@@ -225,6 +225,14 @@ pub extern "C" fn mono_linux_resolve_stream(
     } else {
         unsafe { CStr::from_ptr(quality) }.to_string_lossy().into_owned()
     };
+    if let Some(path) = h.core.downloads().local_path(id.clone()) {
+        return to_c_str(serde_json::json!({
+            "url": format!("file://{path}"),
+            "format": "offline",
+            "lossless": true,
+            "quality": "offline",
+        }).to_string());
+    }
     let streams = h.core.streams();
     let res = crate::rt::rt().block_on(async move { streams.resolve(id, q).await });
     match res {
@@ -511,4 +519,201 @@ pub extern "C" fn mono_linux_playlist_remove_track(
     let pid = unsafe { CStr::from_ptr(playlist_id) }.to_string_lossy().into_owned();
     let tid = unsafe { CStr::from_ptr(track_id) }.to_string_lossy().into_owned();
     h.core.playlists().remove_track(pid, tid, index);
+}
+
+#[no_mangle]
+pub extern "C" fn mono_linux_download_track(handle: *mut MonoLinuxHandle, track_json: *const c_char) -> c_int {
+    if handle.is_null() || track_json.is_null() { return 0; }
+    let h = unsafe { &*handle };
+    let s = unsafe { CStr::from_ptr(track_json) }.to_string_lossy();
+    if let Ok(t) = serde_json::from_str::<Track>(&s) {
+        h.core.downloads().download(vec![t]);
+        return 1;
+    }
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn mono_linux_downloads_list(handle: *mut MonoLinuxHandle) -> *mut c_char {
+    if handle.is_null() { return to_c_str("[]".into()); }
+    let h = unsafe { &*handle };
+    let st = h.core.downloads().state();
+    let arr: Vec<serde_json::Value> = st.items.into_iter().map(|d| {
+        let state = match d.state {
+            crate::downloads::DownloadState::Queued => "queued",
+            crate::downloads::DownloadState::Downloading => "downloading",
+            crate::downloads::DownloadState::Completed => "completed",
+            crate::downloads::DownloadState::Failed => "failed",
+        };
+        let artist = d.track.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
+        serde_json::json!({
+            "id": d.track.id,
+            "title": d.track.title,
+            "artist": artist,
+            "album": d.track.album_title.as_deref().unwrap_or(""),
+            "artwork": d.track.artwork.as_deref().unwrap_or(""),
+            "duration_ms": d.track.duration_ms,
+            "state": state,
+            "bytes": d.bytes,
+            "total": d.total,
+            "error": d.error.unwrap_or_default(),
+            "raw": d.track,
+        })
+    }).collect();
+    to_c_str(serde_json::Value::Array(arr).to_string())
+}
+
+#[no_mangle]
+pub extern "C" fn mono_linux_download_remove(handle: *mut MonoLinuxHandle, track_id: *const c_char) {
+    if handle.is_null() || track_id.is_null() { return; }
+    let h = unsafe { &*handle };
+    let id = unsafe { CStr::from_ptr(track_id) }.to_string_lossy().into_owned();
+    h.core.downloads().remove(vec![id]);
+}
+
+#[no_mangle]
+pub extern "C" fn mono_linux_download_retry(handle: *mut MonoLinuxHandle) {
+    if handle.is_null() { return; }
+    let h = unsafe { &*handle };
+    h.core.downloads().retry_failed();
+}
+
+#[no_mangle]
+pub extern "C" fn mono_linux_radio(handle: *mut MonoLinuxHandle, track_json: *const c_char) -> *mut c_char {
+    if handle.is_null() || track_json.is_null() { return to_c_str("[]".into()); }
+    let h = unsafe { &*handle };
+    let s = unsafe { CStr::from_ptr(track_json) }.to_string_lossy();
+    let track: Track = match serde_json::from_str(&s) {
+        Ok(t) => t,
+        Err(_) => return to_c_str("[]".into()),
+    };
+    let core = h.core.clone();
+    let tracks = crate::rt::rt().block_on(async move {
+        core.radio_batch(vec![track], vec![], 25).await
+    });
+    to_c_str(tracks_to_json(&tracks))
+}
+
+#[no_mangle]
+pub extern "C" fn mono_linux_home_overview(handle: *mut MonoLinuxHandle) -> *mut c_char {
+    if handle.is_null() { return to_c_str("{}".into()); }
+    let h = unsafe { &*handle };
+    let hs = h.core.home.state();
+    to_c_str(serde_json::json!({
+        "songs": tracks_to_val(&hs.songs.items),
+        "albums": albums_to_val(&hs.albums.items),
+        "artists": artists_to_val(&hs.artists.items),
+    }).to_string())
+}
+
+#[no_mangle]
+pub extern "C" fn mono_linux_podcasts_top(handle: *mut MonoLinuxHandle, query: *const c_char) -> *mut c_char {
+    if handle.is_null() { return to_c_str("[]".into()); }
+    let h = unsafe { &*handle };
+    let q = if query.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(query) }.to_string_lossy().into_owned()
+    };
+    let pod = h.core.podcasts();
+    let shows: Vec<crate::podcasts::PodcastShow> = crate::rt::rt().block_on(async move {
+        if q.trim().is_empty() {
+            pod.top(None, None, 30).await.unwrap_or_default()
+        } else {
+            pod.search(q, None, 30).await.map(|s| s.shows).unwrap_or_default()
+        }
+    });
+    let arr: Vec<serde_json::Value> = shows.into_iter().map(|s| {
+        serde_json::json!({
+            "id": s.id,
+            "title": s.title,
+            "author": s.author.unwrap_or_default(),
+            "episode_count": s.episode_count,
+        })
+    }).collect();
+    to_c_str(serde_json::Value::Array(arr).to_string())
+}
+
+#[no_mangle]
+pub extern "C" fn mono_linux_podcast_show(handle: *mut MonoLinuxHandle, show_id: *const c_char) -> *mut c_char {
+    if handle.is_null() || show_id.is_null() { return to_c_str("{}".into()); }
+    let h = unsafe { &*handle };
+    let id = unsafe { CStr::from_ptr(show_id) }.to_string_lossy().into_owned();
+    let pod = h.core.podcasts();
+    let res = crate::rt::rt().block_on(async move { pod.show(id, 0, 50, false).await });
+    match res {
+        Ok(page) => {
+            let tracks: Vec<Track> = page.episodes.into_iter().map(|e| e.track).collect();
+            to_c_str(serde_json::json!({
+                "title": page.show.title,
+                "author": page.show.author.unwrap_or_default(),
+                "tracks": tracks_to_val(&tracks),
+            }).to_string())
+        }
+        Err(e) => to_c_str(serde_json::json!({ "error": e.to_string() }).to_string()),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mono_linux_unreleased_artists(handle: *mut MonoLinuxHandle) -> *mut c_char {
+    if handle.is_null() { return to_c_str("[]".into()); }
+    let h = unsafe { &*handle };
+    let unr = h.core.unreleased();
+    let artists = crate::rt::rt().block_on(async move { unr.artists().await.unwrap_or_default() });
+    let arr: Vec<serde_json::Value> = artists.into_iter().map(|a| {
+        serde_json::json!({
+            "sheet_id": a.sheet_id,
+            "name": a.name,
+        })
+    }).collect();
+    to_c_str(serde_json::Value::Array(arr).to_string())
+}
+
+#[no_mangle]
+pub extern "C" fn mono_linux_unreleased_artist(handle: *mut MonoLinuxHandle, sheet_id: *const c_char) -> *mut c_char {
+    if handle.is_null() || sheet_id.is_null() { return to_c_str("{}".into()); }
+    let h = unsafe { &*handle };
+    let id = unsafe { CStr::from_ptr(sheet_id) }.to_string_lossy().into_owned();
+    let unr = h.core.unreleased();
+    let res = crate::rt::rt().block_on(async move { unr.artist(id).await });
+    match res {
+        Ok(page) => {
+            let eras: Vec<serde_json::Value> = page.eras.into_iter().map(|e| {
+                serde_json::json!({
+                    "name": e.name,
+                    "timeline": e.timeline.unwrap_or_default(),
+                    "available_count": e.available_count,
+                    "track_count": e.track_count,
+                })
+            }).collect();
+            to_c_str(serde_json::json!({
+                "sheet_id": page.artist.sheet_id,
+                "name": page.artist.name,
+                "eras": eras,
+            }).to_string())
+        }
+        Err(e) => to_c_str(serde_json::json!({ "error": e.to_string() }).to_string()),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mono_linux_unreleased_project(
+    handle: *mut MonoLinuxHandle,
+    sheet_id: *const c_char,
+    era: *const c_char,
+) -> *mut c_char {
+    if handle.is_null() || sheet_id.is_null() || era.is_null() { return to_c_str("{}".into()); }
+    let h = unsafe { &*handle };
+    let sid = unsafe { CStr::from_ptr(sheet_id) }.to_string_lossy().into_owned();
+    let er = unsafe { CStr::from_ptr(era) }.to_string_lossy().into_owned();
+    let unr = h.core.unreleased();
+    let res = crate::rt::rt().block_on(async move { unr.project(sid, er).await });
+    match res {
+        Ok(proj) => to_c_str(serde_json::json!({
+            "title": proj.era.name,
+            "artist": proj.artist.name,
+            "tracks": tracks_to_val(&proj.tracks),
+        }).to_string()),
+        Err(e) => to_c_str(serde_json::json!({ "error": e.to_string() }).to_string()),
+    }
 }
