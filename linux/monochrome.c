@@ -588,7 +588,8 @@ static void show_challenge_window(void) {
     gtk_window_set_transient_for(GTK_WINDOW(win), GTK_WINDOW(g_app.window));
     gtk_window_set_modal(GTK_WINDOW(win), TRUE);
 
-    WebKitUserContentManager *ucm = webkit_user_content_manager_new();
+    GtkWidget *wv = webkit_web_view_new();
+    WebKitUserContentManager *ucm = webkit_web_view_get_user_content_manager(WEBKIT_WEB_VIEW(wv));
     WebKitUserScript *script = webkit_user_script_new(
         CHALLENGE_HOOK,
         WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
@@ -599,13 +600,18 @@ static void show_challenge_window(void) {
     webkit_user_content_manager_register_script_message_handler(ucm, "MonoNative");
     g_signal_connect(ucm, "script-message-received::MonoNative", G_CALLBACK(on_challenge_msg), NULL);
 
-    GtkWidget *wv = webkit_web_view_new_with_user_content_manager(ucm);
     WebKitSettings *ws = webkit_web_view_get_settings(WEBKIT_WEB_VIEW(wv));
     webkit_settings_set_enable_javascript(ws, TRUE);
     webkit_settings_set_enable_webgl(ws, FALSE);
     webkit_web_view_load_uri(WEBKIT_WEB_VIEW(wv), "https://monochrome.st/challenge");
 
-    gtk_container_add(GTK_CONTAINER(win), wv);
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    GtkWidget *hint = gtk_label_new("Verifying playback... (complete check below if prompted)");
+    gtk_widget_set_margin_top(hint, 8);
+    gtk_widget_set_margin_bottom(hint, 4);
+    gtk_box_pack_start(GTK_BOX(box), hint, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), wv, TRUE, TRUE, 0);
+    gtk_container_add(GTK_CONTAINER(win), box);
     g_signal_connect(win, "destroy", G_CALLBACK(on_challenge_destroy), NULL);
     g_app.challenge_win = win;
     gtk_widget_show_all(win);
