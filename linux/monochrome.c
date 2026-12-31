@@ -1647,6 +1647,64 @@ static gpointer unreleased_worker(gpointer data) {
     return NULL;
 }
 
+typedef struct {
+    int filter;
+    char *json;
+} DiscoverOverviewRes;
+
+static gboolean on_discover_overview_ready(gpointer data) {
+    DiscoverOverviewRes *res = (DiscoverOverviewRes*)data;
+    if (g_app.current_tab == 1 && g_app.discover_filter == res->filter) {
+        const char *end = res->json + strlen(res->json);
+        const char *ve = NULL;
+        clear_container(g_app.list_box);
+
+        if (res->filter == 0) {
+            const char *vs = json_obj_find_val(res->json, end, "songs", &ve);
+            GPtrArray *arr = parse_tracks_array(vs, ve);
+            char *st = g_strdup_printf("Discover Songs: %u", arr->len);
+            gtk_label_set_text(GTK_LABEL(g_app.status_lbl), st);
+            g_free(st);
+            populate_browse_tracks(&g_app, arr);
+        } else if (res->filter == 1) {
+            const char *vs = json_obj_find_val(res->json, end, "albums", &ve);
+            GPtrArray *arr = parse_albums_array(vs, ve);
+            if (g_app.browse_albums) g_ptr_array_unref(g_app.browse_albums);
+            g_app.browse_albums = arr;
+            char *st = g_strdup_printf("Discover Albums: %u", arr->len);
+            gtk_label_set_text(GTK_LABEL(g_app.status_lbl), st);
+            g_free(st);
+            for (guint i = 0; i < arr->len; i++)
+                add_album_row(g_app.list_box, (AlbumItem*)g_ptr_array_index(arr, i));
+            gtk_widget_show_all(g_app.list_box);
+        } else {
+            const char *vs = json_obj_find_val(res->json, end, "artists", &ve);
+            GPtrArray *arr = parse_artists_array(vs, ve);
+            if (g_app.browse_artists) g_ptr_array_unref(g_app.browse_artists);
+            g_app.browse_artists = arr;
+            char *st = g_strdup_printf("Discover Artists: %u", arr->len);
+            gtk_label_set_text(GTK_LABEL(g_app.status_lbl), st);
+            g_free(st);
+            for (guint i = 0; i < arr->len; i++)
+                add_artist_row(g_app.list_box, (ArtistItem*)g_ptr_array_index(arr, i));
+            gtk_widget_show_all(g_app.list_box);
+        }
+    }
+    mono_linux_free_str(res->json);
+    g_free(res);
+    return FALSE;
+}
+
+static gpointer discover_overview_worker(gpointer data) {
+    int filter = GPOINTER_TO_INT(data);
+    char *json = mono_linux_home_overview(g_app.core);
+    DiscoverOverviewRes *res = g_new0(DiscoverOverviewRes, 1);
+    res->filter = filter;
+    res->json = json;
+    g_idle_add(on_discover_overview_ready, res);
+    return NULL;
+}
+
 static void load_discover_view(AppState *app) {
     if (app->discover_filter == 3) {
         gtk_label_set_text(GTK_LABEL(app->status_lbl), "Loading Podcasts...");
@@ -1659,42 +1717,8 @@ static void load_discover_view(AppState *app) {
         return;
     }
 
-    char *json = mono_linux_home_overview(app->core);
-    const char *end = json + strlen(json);
-    const char *ve = NULL;
-    clear_container(app->list_box);
-
-    if (app->discover_filter == 0) {
-        const char *vs = json_obj_find_val(json, end, "songs", &ve);
-        GPtrArray *arr = parse_tracks_array(vs, ve);
-        char *st = g_strdup_printf("Discover Songs: %u", arr->len);
-        gtk_label_set_text(GTK_LABEL(app->status_lbl), st);
-        g_free(st);
-        populate_browse_tracks(app, arr);
-    } else if (app->discover_filter == 1) {
-        const char *vs = json_obj_find_val(json, end, "albums", &ve);
-        GPtrArray *arr = parse_albums_array(vs, ve);
-        if (app->browse_albums) g_ptr_array_unref(app->browse_albums);
-        app->browse_albums = arr;
-        char *st = g_strdup_printf("Discover Albums: %u", arr->len);
-        gtk_label_set_text(GTK_LABEL(app->status_lbl), st);
-        g_free(st);
-        for (guint i = 0; i < arr->len; i++)
-            add_album_row(app->list_box, (AlbumItem*)g_ptr_array_index(arr, i));
-        gtk_widget_show_all(app->list_box);
-    } else {
-        const char *vs = json_obj_find_val(json, end, "artists", &ve);
-        GPtrArray *arr = parse_artists_array(vs, ve);
-        if (app->browse_artists) g_ptr_array_unref(app->browse_artists);
-        app->browse_artists = arr;
-        char *st = g_strdup_printf("Discover Artists: %u", arr->len);
-        gtk_label_set_text(GTK_LABEL(app->status_lbl), st);
-        g_free(st);
-        for (guint i = 0; i < arr->len; i++)
-            add_artist_row(app->list_box, (ArtistItem*)g_ptr_array_index(arr, i));
-        gtk_widget_show_all(app->list_box);
-    }
-    mono_linux_free_str(json);
+    gtk_label_set_text(GTK_LABEL(app->status_lbl), "Loading Discover...");
+    g_thread_new("mono-disc-ov", discover_overview_worker, GINT_TO_POINTER(app->discover_filter));
 }
 
 static void open_playlist_detail(int pl_idx) {

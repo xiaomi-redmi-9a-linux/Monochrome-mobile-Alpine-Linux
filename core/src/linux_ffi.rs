@@ -149,6 +149,7 @@ pub extern "C" fn mono_linux_init(data_dir: *const c_char) -> *mut MonoLinuxHand
         listener,
     );
     core.home.clone().ensure();
+    core.home.clone().ensure_explore(0, false);
     Box::into_raw(Box::new(MonoLinuxHandle { core }))
 }
 
@@ -599,9 +600,32 @@ pub extern "C" fn mono_linux_home_overview(handle: *mut MonoLinuxHandle) -> *mut
     if handle.is_null() { return to_c_str("{}".into()); }
     let h = unsafe { &*handle };
     let hs = h.core.home.state();
+    let mut songs = hs.songs.items;
+    let mut albums = hs.albums.items;
+    if songs.is_empty() || albums.is_empty() {
+        let explore = hs.explore.get(&0).cloned().map(|ef| crate::recommendations::Explore {
+            complete: true,
+            new_albums: ef.new_albums.items,
+            albums: ef.albums.items,
+            tracks: ef.tracks.items,
+        }).or_else(|| {
+            let recs = h.core.recommendations();
+            crate::rt::rt().block_on(async move { recs.explore(0).await })
+        });
+        if let Some(ex) = explore {
+            if songs.is_empty() {
+                songs = ex.tracks;
+            }
+            if albums.is_empty() {
+                let mut combined = ex.new_albums;
+                combined.extend(ex.albums);
+                albums = combined;
+            }
+        }
+    }
     to_c_str(serde_json::json!({
-        "songs": tracks_to_val(&hs.songs.items),
-        "albums": albums_to_val(&hs.albums.items),
+        "songs": tracks_to_val(&songs),
+        "albums": albums_to_val(&albums),
         "artists": artists_to_val(&hs.artists.items),
     }).to_string())
 }
