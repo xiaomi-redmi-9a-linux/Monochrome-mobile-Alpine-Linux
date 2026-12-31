@@ -411,6 +411,7 @@ typedef struct {
     GtkWidget *main_stack;
 
     /* Browse page */
+    GtkWidget *tab_btns[4];
     GtkWidget *search_box;
     GtkWidget *search_entry;
     GtkWidget *sub_bar;
@@ -800,18 +801,82 @@ static void on_detail_remove_pl_track(GtkButton *btn, gpointer user_data) {
     gtk_stack_set_visible_child_name(GTK_STACK(g_app.main_stack), "browse");
 }
 
+static void on_track_radio_clicked(GtkButton *b, gpointer user_data) {
+    TrackItem *t = (TrackItem*)user_data;
+    if (!t || !t->raw_json || t->raw_json[0] != '{') return;
+    gtk_label_set_text(GTK_LABEL(g_app.status_lbl), "Starting Radio...");
+    g_thread_new("mono-radio", radio_worker, g_strdup(t->raw_json));
+}
+
+static void on_pop_action(GtkButton *b, gpointer pop) {
+    gtk_popover_popdown(GTK_POPOVER(pop));
+}
+
+static void on_track_more_clicked(GtkButton *btn, gpointer user_data) {
+    TrackItem *t = (TrackItem*)user_data;
+    if (!t) return;
+    int pl_idx = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(btn), "pl-idx"));
+    gboolean allow_rm = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(btn), "allow-rm"));
+
+    GtkWidget *pop = gtk_popover_new(GTK_WIDGET(btn));
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+    gtk_widget_set_margin_start(box, 8);
+    gtk_widget_set_margin_end(box, 8);
+    gtk_widget_set_margin_top(box, 8);
+    gtk_widget_set_margin_bottom(box, 8);
+
+    GtkWidget *b_q = gtk_button_new_with_label("＋  Add to Queue");
+    GtkWidget *b_p = gtk_button_new_with_label("♫  Add to Playlist");
+    GtkWidget *b_d = gtk_button_new_with_label("⬇  Download Offline");
+    GtkWidget *b_r = gtk_button_new_with_label("📻  Start Radio");
+    gtk_style_context_add_class(gtk_widget_get_style_context(b_q), "pop-btn");
+    gtk_style_context_add_class(gtk_widget_get_style_context(b_p), "pop-btn");
+    gtk_style_context_add_class(gtk_widget_get_style_context(b_d), "pop-btn");
+    gtk_style_context_add_class(gtk_widget_get_style_context(b_r), "pop-btn");
+    g_signal_connect(b_q, "clicked", G_CALLBACK(on_add_queue_clicked), t);
+    g_signal_connect(b_q, "clicked", G_CALLBACK(on_pop_action), pop);
+    g_signal_connect(b_p, "clicked", G_CALLBACK(on_add_to_playlist_clicked), t);
+    g_signal_connect(b_p, "clicked", G_CALLBACK(on_pop_action), pop);
+    g_signal_connect(b_d, "clicked", G_CALLBACK(on_download_track_clicked), t);
+    g_signal_connect(b_d, "clicked", G_CALLBACK(on_pop_action), pop);
+    g_signal_connect(b_r, "clicked", G_CALLBACK(on_track_radio_clicked), t);
+    g_signal_connect(b_r, "clicked", G_CALLBACK(on_pop_action), pop);
+
+    gtk_box_pack_start(GTK_BOX(box), b_q, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), b_p, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), b_d, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), b_r, FALSE, FALSE, 0);
+
+    if (allow_rm) {
+        GtkWidget *b_rm = gtk_button_new_with_label("✕  Remove from Playlist");
+        gtk_style_context_add_class(gtk_widget_get_style_context(b_rm), "pop-btn");
+        g_signal_connect(b_rm, "clicked", G_CALLBACK(on_detail_remove_pl_track), GINT_TO_POINTER(pl_idx));
+        g_signal_connect(b_rm, "clicked", G_CALLBACK(on_pop_action), pop);
+        gtk_box_pack_start(GTK_BOX(box), b_rm, FALSE, FALSE, 0);
+    }
+
+    gtk_container_add(GTK_CONTAINER(pop), box);
+    gtk_widget_show_all(box);
+    gtk_popover_popup(GTK_POPOVER(pop));
+}
+
 static void add_track_row(GtkWidget *list_box, GPtrArray *pool, int idx, TrackItem *t, gboolean allow_pl_remove) {
-    GtkWidget *row_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    GtkWidget *row_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
     gtk_widget_set_margin_start(row_box, 12);
     gtk_widget_set_margin_end(row_box, 8);
-    gtk_widget_set_margin_top(row_box, 10);
-    gtk_widget_set_margin_bottom(row_box, 10);
+    gtk_widget_set_margin_top(row_box, 9);
+    gtk_widget_set_margin_bottom(row_box, 9);
 
     RowAction *ra = g_new0(RowAction, 1);
     ra->kind = ROW_TRACK;
     ra->index = idx;
     ra->track_pool = pool;
     g_object_set_data_full(G_OBJECT(row_box), "row-action", ra, (GDestroyNotify)g_free);
+
+    GtkWidget *art_badge = gtk_label_new("♫");
+    gtk_widget_set_size_request(art_badge, 44, 44);
+    gtk_style_context_add_class(gtk_widget_get_style_context(art_badge), "art-badge");
+    gtk_box_pack_start(GTK_BOX(row_box), art_badge, FALSE, FALSE, 0);
 
     GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
     gtk_widget_set_hexpand(vbox, TRUE);
@@ -835,31 +900,16 @@ static void add_track_row(GtkWidget *list_box, GPtrArray *pool, int idx, TrackIt
     gtk_box_pack_start(GTK_BOX(vbox), sub, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(row_box), vbox, TRUE, TRUE, 0);
 
-    if (allow_pl_remove) {
-        GtkWidget *rm_btn = gtk_button_new_with_label("✕");
-        gtk_style_context_add_class(gtk_widget_get_style_context(rm_btn), "q-btn");
-        g_signal_connect(rm_btn, "clicked", G_CALLBACK(on_detail_remove_pl_track), GINT_TO_POINTER(idx));
-        gtk_box_pack_end(GTK_BOX(row_box), rm_btn, FALSE, FALSE, 0);
-    }
-
-    GtkWidget *pl_btn = gtk_button_new_with_label("+P");
-    gtk_style_context_add_class(gtk_widget_get_style_context(pl_btn), "q-btn");
-    g_signal_connect(pl_btn, "clicked", G_CALLBACK(on_add_to_playlist_clicked), t);
-    gtk_box_pack_end(GTK_BOX(row_box), pl_btn, FALSE, FALSE, 0);
-
-    GtkWidget *dl_btn = gtk_button_new_with_label("⬇");
-    gtk_style_context_add_class(gtk_widget_get_style_context(dl_btn), "q-btn");
-    g_signal_connect(dl_btn, "clicked", G_CALLBACK(on_download_track_clicked), t);
-    gtk_box_pack_end(GTK_BOX(row_box), dl_btn, FALSE, FALSE, 0);
-
-    GtkWidget *q_btn = gtk_button_new_with_label("+Q");
-    gtk_style_context_add_class(gtk_widget_get_style_context(q_btn), "q-btn");
-    g_signal_connect(q_btn, "clicked", G_CALLBACK(on_add_queue_clicked), t);
-    gtk_box_pack_end(GTK_BOX(row_box), q_btn, FALSE, FALSE, 0);
+    GtkWidget *more_btn = gtk_button_new_with_label("⋯");
+    gtk_style_context_add_class(gtk_widget_get_style_context(more_btn), "more-btn");
+    g_object_set_data(G_OBJECT(more_btn), "pl-idx", GINT_TO_POINTER(idx));
+    g_object_set_data(G_OBJECT(more_btn), "allow-rm", GINT_TO_POINTER(allow_pl_remove));
+    g_signal_connect(more_btn, "clicked", G_CALLBACK(on_track_more_clicked), t);
+    gtk_box_pack_end(GTK_BOX(row_box), more_btn, FALSE, FALSE, 0);
 
     int liked = mono_linux_is_liked(g_app.core, t->id);
     GtkWidget *like_btn = gtk_button_new_with_label(liked ? "♥" : "♡");
-    gtk_style_context_add_class(gtk_widget_get_style_context(like_btn), "like-btn");
+    gtk_style_context_add_class(gtk_widget_get_style_context(like_btn), liked ? "like-active" : "like-btn");
     g_signal_connect(like_btn, "clicked", G_CALLBACK(on_like_clicked), t);
     gtk_box_pack_end(GTK_BOX(row_box), like_btn, FALSE, FALSE, 0);
 
@@ -1874,28 +1924,45 @@ static void on_detail_back(GtkButton *b, gpointer d) {
 }
 
 /* --- Sub-filter bar (Search / Library) --- */
+static void rebuild_sub_bar(AppState *app);
+
 static void on_discover_filter_btn(GtkButton *b, gpointer val) {
     g_app.discover_filter = GPOINTER_TO_INT(val);
+    rebuild_sub_bar(&g_app);
     load_discover_view(&g_app);
 }
 
 static void on_search_filter_btn(GtkButton *b, gpointer val) {
     g_app.search_filter = GPOINTER_TO_INT(val);
+    rebuild_sub_bar(&g_app);
     render_search_view(&g_app);
 }
 
 static void on_library_filter_btn(GtkButton *b, gpointer val) {
     g_app.library_filter = GPOINTER_TO_INT(val);
+    rebuild_sub_bar(&g_app);
     render_library_view(&g_app);
 }
 
+static void update_active_tab_ui(AppState *app) {
+    for (int i = 0; i < 4; i++) {
+        if (!app->tab_btns[i]) continue;
+        GtkStyleContext *ctx = gtk_widget_get_style_context(app->tab_btns[i]);
+        if (i == app->current_tab) gtk_style_context_add_class(ctx, "tab-active");
+        else gtk_style_context_remove_class(ctx, "tab-active");
+    }
+}
+
 static void rebuild_sub_bar(AppState *app) {
+    update_active_tab_ui(app);
     clear_container(app->sub_bar);
     if (app->current_tab == 0) {
         const char *labels[] = { "Tracks", "Albums", "Artists" };
         for (int i = 0; i < 3; i++) {
             GtkWidget *btn = gtk_button_new_with_label(labels[i]);
-            gtk_style_context_add_class(gtk_widget_get_style_context(btn), "sub-btn");
+            GtkStyleContext *ctx = gtk_widget_get_style_context(btn);
+            gtk_style_context_add_class(ctx, "sub-btn");
+            if (i == app->search_filter) gtk_style_context_add_class(ctx, "sub-active");
             g_signal_connect(btn, "clicked", G_CALLBACK(on_search_filter_btn), GINT_TO_POINTER(i));
             gtk_box_pack_start(GTK_BOX(app->sub_bar), btn, TRUE, TRUE, 0);
         }
@@ -1904,7 +1971,9 @@ static void rebuild_sub_bar(AppState *app) {
         const char *labels[] = { "Songs", "Albums", "Artists", "Podcasts", "Unreleased" };
         for (int i = 0; i < 5; i++) {
             GtkWidget *btn = gtk_button_new_with_label(labels[i]);
-            gtk_style_context_add_class(gtk_widget_get_style_context(btn), "sub-btn");
+            GtkStyleContext *ctx = gtk_widget_get_style_context(btn);
+            gtk_style_context_add_class(ctx, "sub-btn");
+            if (i == app->discover_filter) gtk_style_context_add_class(ctx, "sub-active");
             g_signal_connect(btn, "clicked", G_CALLBACK(on_discover_filter_btn), GINT_TO_POINTER(i));
             gtk_box_pack_start(GTK_BOX(app->sub_bar), btn, TRUE, TRUE, 0);
         }
@@ -1913,7 +1982,9 @@ static void rebuild_sub_bar(AppState *app) {
         const char *labels[] = { "Liked", "Albums", "Artists", "History", "Downloads" };
         for (int i = 0; i < 5; i++) {
             GtkWidget *btn = gtk_button_new_with_label(labels[i]);
-            gtk_style_context_add_class(gtk_widget_get_style_context(btn), "sub-btn");
+            GtkStyleContext *ctx = gtk_widget_get_style_context(btn);
+            gtk_style_context_add_class(ctx, "sub-btn");
+            if (i == app->library_filter) gtk_style_context_add_class(ctx, "sub-active");
             g_signal_connect(btn, "clicked", G_CALLBACK(on_library_filter_btn), GINT_TO_POINTER(i));
             gtk_box_pack_start(GTK_BOX(app->sub_bar), btn, TRUE, TRUE, 0);
         }
@@ -2461,31 +2532,43 @@ static gboolean on_gst_bus(GstBus *bus, GstMessage *msg, gpointer d) {
 static void apply_css(void) {
     GtkCssProvider *css = gtk_css_provider_new();
     gtk_css_provider_load_from_data(css,
-        "window, .mono-bg { background-color: #0a0a0a; color: #f2f2f2; }"
-        "headerbar, .mono-top { background-color: #111111; border-bottom: 1px solid #262626; }"
-        ".mono-title { font-size: 20px; font-weight: bold; color: #ffffff; }"
-        ".tab-btn { background: #1c1c1c; color: #cccccc; border: 1px solid #2e2e2e; border-radius: 8px; padding: 9px 10px; font-size: 13px; font-weight: 600; }"
-        ".tab-btn:active, .tab-btn:hover { background: #ffffff; color: #0a0a0a; }"
-        ".sub-btn { background: #141414; color: #bbbbbb; border: 1px solid #2a2a2a; border-radius: 14px; padding: 6px 10px; font-size: 12px; font-weight: 600; }"
-        ".qual-btn { background: #1b2420; color: #8de6b8; border: 1px solid #2e4a3d; border-radius: 8px; padding: 5px 10px; font-size: 12px; font-weight: 600; }"
-        ".section-hdr { font-size: 12px; font-weight: bold; color: #8de6b8; }"
-        "entry { background: #181818; color: #ffffff; border: 1px solid #333333; border-radius: 8px; padding: 10px; font-size: 16px; }"
-        "list, row { background-color: #0a0a0a; border-bottom: 1px solid #1c1c1c; }"
-        "row:selected { background-color: #1f1f1f; }"
-        ".track-title { font-size: 16px; font-weight: 600; color: #ffffff; }"
-        ".queue-active { font-size: 16px; font-weight: bold; color: #8de6b8; }"
-        ".track-sub { font-size: 13px; color: #999999; }"
-        ".big-title { font-size: 21px; font-weight: bold; color: #ffffff; }"
-        ".big-sub { font-size: 15px; color: #bbbbbb; }"
-        ".like-btn { background: transparent; color: #cccccc; border: none; font-size: 20px; padding: 6px 6px; }"
-        ".q-btn { background: #1e1e1e; color: #cccccc; border: 1px solid #333333; border-radius: 6px; font-size: 12px; padding: 4px 7px; }"
-        ".player-bar { background-color: #141414; border-top: 1px solid #2c2c2c; padding: 10px; }"
-        ".ctrl-btn { background: #222222; color: #ffffff; border-radius: 22px; min-width: 46px; min-height: 44px; font-size: 16px; border: 1px solid #3a3a3a; }"
-        ".ctrl-active { background: #294a39; color: #8de6b8; border-color: #4f8a6b; }"
-        ".play-btn { background: #ffffff; color: #0a0a0a; border-radius: 24px; min-width: 54px; min-height: 48px; font-size: 20px; font-weight: bold; }"
-        ".lyric-line { font-size: 17px; color: #777777; }"
-        ".lyric-active { font-size: 20px; font-weight: bold; color: #ffffff; }"
-        ".status-lbl { font-size: 12px; color: #888888; }",
+        "window, .mono-bg { background-color: #0b0b0f; color: #f5f5f7; }"
+        "headerbar, .mono-top { background: linear-gradient(to bottom, #16161f, #0f0f15); border-bottom: 1px solid #22222e; }"
+        ".mono-title { font-size: 21px; font-weight: 800; letter-spacing: 1px; color: #ffffff; }"
+        ".tab-btn { background: #171720; color: #a0a0b0; border: 1px solid #262634; border-radius: 18px; padding: 9px 10px; font-size: 13px; font-weight: 600; }"
+        ".tab-active { background: #ffffff; color: #0b0b0f; border-color: #ffffff; font-weight: 700; }"
+        ".sub-btn { background: #14141c; color: #9c9cac; border: 1px solid #252533; border-radius: 16px; padding: 6px 10px; font-size: 12px; font-weight: 600; }"
+        ".sub-active { background: #173426; color: #6ee7b7; border-color: #2f6e50; }"
+        ".qual-btn { background: #173426; color: #6ee7b7; border: 1px solid #2f6e50; border-radius: 14px; padding: 5px 11px; font-size: 12px; font-weight: 700; }"
+        ".section-hdr { font-size: 11px; font-weight: 800; letter-spacing: 1px; color: #6ee7b7; }"
+        "entry { background: #16161f; color: #ffffff; border: 1px solid #2d2d3d; border-radius: 14px; padding: 10px 14px; font-size: 15px; }"
+        "entry:focus { border-color: #6ee7b7; }"
+        "list, row { background-color: #0b0b0f; border-bottom: 1px solid #16161f; }"
+        "row:selected { background-color: #191924; }"
+        ".art-badge { background: linear-gradient(135deg, #1f2230, #161822); color: #6ee7b7; border: 1px solid #2b2f42; border-radius: 10px; font-size: 18px; }"
+        ".track-title { font-size: 15px; font-weight: 700; color: #f5f5f7; }"
+        ".queue-active { font-size: 15px; font-weight: 800; color: #6ee7b7; }"
+        ".track-sub { font-size: 12px; color: #8e8e9e; }"
+        ".big-title { font-size: 22px; font-weight: 800; color: #ffffff; }"
+        ".big-sub { font-size: 15px; font-weight: 600; color: #b8b8c8; }"
+        ".like-btn { background: transparent; color: #8e8e9e; border: none; font-size: 20px; padding: 6px; }"
+        ".like-active { background: transparent; color: #1ed760; border: none; font-size: 20px; padding: 6px; }"
+        ".more-btn { background: transparent; color: #b0b0c0; border: none; font-size: 20px; font-weight: bold; padding: 6px 8px; }"
+        ".pop-btn { background: transparent; color: #f5f5f7; border: none; border-radius: 8px; padding: 10px 14px; font-size: 14px; }"
+        ".pop-btn:hover { background: #242432; }"
+        ".q-btn { background: #1a1a24; color: #d0d0de; border: 1px solid #2d2d3d; border-radius: 10px; font-size: 12px; padding: 5px 9px; }"
+        ".player-bar { background: linear-gradient(to right, #171722, #1f1f2d); border: 1px solid #2d2d3e; border-radius: 16px; margin: 4px 10px 8px 10px; padding: 10px 12px; }"
+        ".np-page { background: linear-gradient(to bottom, #1b1d2b, #0b0b0f 55%); }"
+        ".ctrl-btn { background: #1d1d28; color: #ffffff; border-radius: 24px; min-width: 48px; min-height: 46px; font-size: 16px; border: 1px solid #303042; }"
+        ".ctrl-active { background: #173426; color: #6ee7b7; border-color: #2f6e50; }"
+        ".play-btn { background: #ffffff; color: #0b0b0f; border-radius: 28px; min-width: 56px; min-height: 52px; font-size: 20px; font-weight: bold; border: none; }"
+        "scale trough { background-color: #2a2a38; border-radius: 4px; min-height: 4px; }"
+        "scale highlight { background-color: #1ed760; border-radius: 4px; min-height: 4px; }"
+        "scale slider { background-color: #ffffff; border-radius: 8px; min-width: 14px; min-height: 14px; }"
+        "popover { background-color: #181822; border: 1px solid #2e2e3e; border-radius: 14px; }"
+        ".lyric-line { font-size: 17px; color: #78788a; }"
+        ".lyric-active { font-size: 20px; font-weight: 800; color: #ffffff; }"
+        ".status-lbl { font-size: 11px; color: #8e8e9e; }",
         -1, NULL);
     gtk_style_context_add_provider_for_screen(gdk_screen_get_default(),
         GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
@@ -3264,6 +3347,10 @@ int main(int argc, char **argv) {
     GtkWidget *b_home = gtk_button_new_with_label("Discover");
     GtkWidget *b_lib = gtk_button_new_with_label("Library");
     GtkWidget *b_pls = gtk_button_new_with_label("Playlists");
+    g_app.tab_btns[0] = b_search;
+    g_app.tab_btns[1] = b_home;
+    g_app.tab_btns[2] = b_lib;
+    g_app.tab_btns[3] = b_pls;
     gtk_style_context_add_class(gtk_widget_get_style_context(b_search), "tab-btn");
     gtk_style_context_add_class(gtk_widget_get_style_context(b_home), "tab-btn");
     gtk_style_context_add_class(gtk_widget_get_style_context(b_lib), "tab-btn");
@@ -3398,6 +3485,7 @@ int main(int argc, char **argv) {
 
     /* ==================== PAGE 3: NOW PLAYING ==================== */
     GtkWidget *np_root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_style_context_add_class(gtk_widget_get_style_context(np_root), "np-page");
     GtkWidget *np_top = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     gtk_style_context_add_class(gtk_widget_get_style_context(np_top), "mono-top");
     gtk_widget_set_margin_start(np_top, 12);
